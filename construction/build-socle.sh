@@ -17,6 +17,7 @@
 #   paquets-socle-<v>.txt         paquets Debian du socle (binaire, source, version, version du source)
 #   apt-listes-socle-<v>.tar.zst  index apt du moment de la construction : une appli s'installe avec
 #                                 exactement les versions de paquets que ce socle connaît
+#   raspberry-pi.tar              arm64 : fichiers de la partition de démarrage du Raspberry Pi 4
 #   entetes-noyau-<v>.sha256      empreintes des en-têtes (lui-même dans SHA256SUMS)
 #   entetes-noyau-<v>/            en-têtes du noyau exact de ce socle (.deb), pour les applis qui compilent un module :
 #                                 un noyau remplacé par une mise à jour Debian quitte les dépôts, ses en-têtes aussi
@@ -196,6 +197,14 @@ if [ -n "$EXPAT" ]; then
 fi
 chroot "$R" apt-get check
 rm -rf "$R/tmp/refaits"
+# Raspberry Pi 4 (docs/raspberry-pi.md) : fichiers de sa partition de démarrage, signés avec le socle ; l'image garde la liste de leurs empreintes
+rm -f "$OUT/raspberry-pi.tar"
+if [ "$ARCH" = arm64 ]; then
+  "$ICI/raspberry-pi.sh" telecharger "$R" "$W/raspberry-pi.zip"
+  "$ICI/raspberry-pi.sh" preparer "$W/raspberry-pi.zip" "$OUT/raspberry-pi.tar"
+  install -d "$R/usr/lib/socle-immuable"
+  install -m 0644 "$ICI/raspberry-pi/empreintes" "$R/usr/lib/socle-immuable/raspberry-pi.sha256"
+fi
 # en-têtes du noyau de cette image, téléchargés sans être installés
 NOYAU_IMAGE="$(ls "$R/lib/modules" | sort -V | tail -1)"
 rm -rf "$OUT/entetes-noyau-$V"; install -d "$OUT/entetes-noyau-$V"

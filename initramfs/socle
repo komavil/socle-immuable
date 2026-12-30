@@ -381,6 +381,15 @@ socle_regenerer()
 	echo "regeneration_s=$(( $(date +%s) - _t0 ))" >> "$SOCLE/etat-couches"
 }
 
+# Raspberry Pi : aucune horloge sauvegardée. Dernière heure connue remise avant les services (jamais en arrière), NTP corrige ensuite.
+socle_heure()
+{
+	[ "$(uname -m)" = aarch64 ] && [ -f "$1" ] && [ ! -L "$1" ] || return 0
+	_h="$(stat -c %Y "$1")"
+	[ "${_h:-0}" -le "$(date +%s)" ] || date -s "@$_h" >/dev/null 2>&1
+	return 0
+}
+
 socle_choisir_donnees()
 {
 	donnees="$(socle_par_etiquette "$label-DATA" "$disque" "$pref")" || donnees=""
@@ -739,6 +748,8 @@ mountroot()
 		elif ! mount -t ext4 -o rw,noexec,nosuid,nodev,noatime "$donnees" "$D"; then
 			socle_log "disque de données non monté ($donnees)"
 			donnees=""
+		else
+			socle_heure "$D/socle/heure"
 		fi
 	else
 		socle_log "aucun disque $label-DATA : état de l'appli en RAM (perdu à l'arrêt)"

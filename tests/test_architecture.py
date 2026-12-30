@@ -209,3 +209,78 @@ def test_flux_deux_machines_sans_emulation():
     t = (ICI / '.github/workflows/construire-socle.yml').read_text()
     assert re.search(r'arch: amd64, machine: ubuntu-24\.04,', t) and re.search(r'arch: arm64, machine: ubuntu-24\.04-arm,', t)
     assert 'qemu' not in t and '--arch "$ARCH"' in t
+
+
+# ------------------------------------------------------------------------------------------------ Raspberry Pi
+def empreintes_pi():
+    return [l.split() for l in (ICI / 'construction/raspberry-pi/empreintes').read_text().splitlines() if l and not l.startswith('#')]
+
+
+def test_partition_de_demarrage_du_raspberry_pi_liste_fermee(tmp_path, monkeypatch):
+    s = charger('socle', 'arm64', monkeypatch)
+    monkeypatch.setattr(s, 'ESP', str(tmp_path))
+    monkeypatch.setattr(s, 'PI_EMPREINTES', str(ICI / 'construction/raspberry-pi/empreintes'))
+    vraies = {str(tmp_path / n): h for h, n in empreintes_pi()}
+    monkeypatch.setattr(s, 'sha256_fichier', lambda p: vraies.get(p) if Path(p).read_bytes() == b'livre' else 'autre')
+    for p in vraies:
+        Path(p).parent.mkdir(exist_ok=True)
+        Path(p).write_bytes(b'livre')
+    for d in ('EFI', 'loader', 'socle'):
+        (tmp_path / d).mkdir()
+    assert s._pi_ecarts() == []
+    (tmp_path / 'RPI_EFI.fd').write_bytes(b'reglages gardes')              # le micrologiciel y écrit ses variables
+    assert s._pi_ecarts() == []
+    for n in ('recovery.bin', 'autoboot.txt', 'overlays/x.dtbo'):          # lus avant le chargeur
+        (tmp_path / n).touch()
+        assert s._pi_ecarts() == [n]
+        (tmp_path / n).unlink()
+    (tmp_path / 'config.txt').write_text('kernel=autre.img\n')
+    assert s._pi_ecarts() == ['config.txt (différent du fichier livré)']
+    monkeypatch.setattr(s, 'PI_EMPREINTES', str(tmp_path / 'absent'))      # amd64
+    assert s._pi_ecarts() == []
+
+
+def test_fichiers_du_raspberry_pi_empreinte_refusee(tmp_path):
+    (tmp_path / 'x.zip').write_bytes(b'autre')
+    r = subprocess.run([ICI / 'construction/raspberry-pi.sh', 'preparer', tmp_path / 'x.zip', tmp_path / 'x.tar'], capture_output=True, text=True)
+    assert r.returncode == 1 and 'empreinte inattendue' in r.stderr and not (tmp_path / 'x.tar').exists()
+    assert {'RPI_EFI.fd', 'start4.elf', 'config.txt', 'LICENCE.broadcom'} <= {n for _, n in empreintes_pi()}
+
+
+def test_raspberry_pi_signe_et_exige_en_arm64():
+    t = (ICI / 'construction/construire.sh').read_text()
+    assert re.search(r'for f in socle\.env .*raspberry-pi\.tar; do', t) and '[ "$ARCH" != arm64 ] || echo raspberry-pi.tar' in t
+    d = (ICI / 'bin/socle-disque').read_text()
+    assert '[ -z "$PI" ] || tar --no-same-owner' in d and '[ -f "$PI" ] ||' in d
+
+
+@pytest.mark.parametrize('machine,ecart,attendu', [('aarch64', 3600, True), ('aarch64', -3600, False), ('x86_64', 3600, False)])
+def test_heure_remise_jamais_en_arriere(tmp_path, machine, ecart, attendu):
+    t = (ICI / 'initramfs/socle').read_text()
+    f = t[t.index('socle_heure()'):t.index('socle_choisir_donnees()')]
+    h = tmp_path / 'heure'
+    h.touch()
+    os.utime(h, (1_800_000_000 + ecart,) * 2)
+    r = subprocess.run(['sh', '-euc', f'uname() {{ echo {machine}; }}\ndate() {{ if [ "$1" = +%s ]; then echo 1800000000; else echo "$2" > {tmp_path}/mise; fi; }}\n'
+                        f'{f}\nsocle_heure {h}\nsocle_heure {tmp_path}/absent'], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / 'mise').exists() is attendu
+
+
+@pytest.mark.skipif(not shutil.which('gpgv') or not shutil.which('gpg'), reason='gpg absent')
+def test_signature_acceptee_avec_une_horloge_en_retard(tmp_path):
+    """Au premier démarrage, l'horloge du Raspberry Pi est plus ancienne que la clé et la signature."""
+    d = tmp_path / 'g'
+    d.mkdir(mode=0o700)
+    g = ['gpg', '--homedir', str(d), '--batch', '--passphrase', '', '--faked-system-time', '20400101T000000!']
+    (tmp_path / 'f').write_text('x')
+    for a in (['--quick-gen-key', 'essai', 'ed25519', 'sign', 'never'], ['-o', str(tmp_path / 'f.sig'), '-b', str(tmp_path / 'f')],
+              ['-o', str(tmp_path / 'cle.gpg'), '--export']):
+        subprocess.run([*g, *a], check=True, capture_output=True)
+    subprocess.run(['gpgconf', '--homedir', str(d), '--kill', 'all'], capture_output=True)
+    v = ['gpgv', '--keyring', str(tmp_path / 'cle.gpg'), str(tmp_path / 'f.sig'), str(tmp_path / 'f')]
+    assert subprocess.run(v, capture_output=True).returncode != 0
+    assert subprocess.run([v[0], '--ignore-time-conflict', *v[1:]], capture_output=True).returncode == 0
+    for f in ('bin/socle.py', 'bin/socle_couches.py', 'initramfs/socle-couches'):
+        t = (ICI / f).read_text()
+        assert '--ignore-time-conflict' in t and "'gpgv', '--keyring'" not in t

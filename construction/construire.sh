@@ -130,7 +130,7 @@ if [ "$ETAPE" = artefacts-socle ]; then
   (cd "$OUT" && sha256sum "socle_${VER}_${U1}.root.raw" "socle_${VER}_${U2}.verity.raw" "socle_${VER}.efi" \
      "secours-socle_${VER}.efi" "installateur-socle_${VER}.efi" "$CHARGEUR" > SHA256SUMS
      # fichiers qui servent à construire les applis : signés eux aussi
-     for f in socle.env "apt-listes-socle-${VER}.tar.zst" "paquets-socle-${VER}.txt" "entetes-noyau-${VER}.sha256"; do
+     for f in socle.env "apt-listes-socle-${VER}.tar.zst" "paquets-socle-${VER}.txt" "entetes-noyau-${VER}.sha256" raspberry-pi.tar; do
        [ ! -f "$f" ] || sha256sum "$f" >> SHA256SUMS; done)
   chmod 0644 "$OUT"/*.root.raw "$OUT"/*.verity.raw "$OUT"/*.efi
   rm -f "$OUT/verity-format.txt"
@@ -176,7 +176,7 @@ controle_paire() {   # paire (socle, appli) contrôlée avec les clés et les ou
   # sa propre clé)
   gpgv --keyring "$CLE_SOCLE" "$DSOCLE/SHA256SUMS.gpg" "$DSOCLE/SHA256SUMS" || { echo "ÉCHEC : signature du socle refusée par la clé $CLE_SOCLE" >&2; rmdir "$t"; return 1; }
   (cd "$DSOCLE" && sha256sum --quiet -c SHA256SUMS) || { echo "ÉCHEC : fichiers du socle différents de SHA256SUMS" >&2; rmdir "$t"; return 1; }
-  for f in "$(basename "$img")" "$(basename "$ver")" "socle_${SV}.efi" "installateur-socle_${SV}.efi" "secours-socle_${SV}.efi" "$CHARGEUR" socle.env; do
+  for f in "$(basename "$img")" "$(basename "$ver")" "socle_${SV}.efi" "installateur-socle_${SV}.efi" "secours-socle_${SV}.efi" "$CHARGEUR" socle.env $([ "$ARCH" != arm64 ] || echo raspberry-pi.tar); do
     grep -q " $f\$" "$DSOCLE/SHA256SUMS" || { echo "ÉCHEC : $f absent des empreintes signées du socle" >&2; rmdir "$t"; return 1; }
   done
   srh="$(val ROOTHASH "$DSOCLE/socle.env")"; rh="$(val ROOTHASH "$MAN")"

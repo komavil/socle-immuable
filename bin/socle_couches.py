@@ -201,7 +201,7 @@ def signataire(chemin: str, sig: str, cles: str) -> str | None:
     except OSError:
         return None
     for n in noms:
-        if n.endswith('.gpg') and S.run(['gpgv', '--keyring', f'{cles}/{n}', sig, chemin], check=False).returncode == 0:
+        if n.endswith('.gpg') and S.run(['gpgv', '--ignore-time-conflict', '--keyring', f'{cles}/{n}', sig, chemin], check=False).returncode == 0:
             return n[:-4]
     return None
 
@@ -221,7 +221,7 @@ def manifeste_verifie(chemin: str, sig: str, couche: str, attendu: str, version:
     cle = f'{cles}/{attendu}.gpg'
     if not attendu or not os.path.isfile(cle) or not os.path.getsize(cle):
         raise S.SocleErreur(f'« {attendu} » inconnu de ce socle (aucune clé de publication à ce nom)')
-    if S.run(['gpgv', '--keyring', cle, sig, chemin], check=False).returncode != 0:
+    if S.run(['gpgv', '--ignore-time-conflict', '--keyring', cle, sig, chemin], check=False).returncode != 0:
         autre = signataire(chemin, sig, cles)
         if autre:
             raise S.SocleErreur(f'image d\'une autre origine : manifeste signé par la clé de « {autre} », la clé de '
@@ -674,7 +674,7 @@ def paires_verifiees(chemin: str, sig: str) -> dict:
     for p in (chemin, sig):
         if not os.path.isfile(p) or os.path.islink(p) or os.path.getsize(p) > MAN_MAX:
             raise S.SocleErreur('liste signée des paires validées absente')
-    if not n or not os.path.isfile(cle) or S.run(['gpgv', '--keyring', cle, sig, chemin], check=False).returncode != 0:
+    if not n or not os.path.isfile(cle) or S.run(['gpgv', '--ignore-time-conflict', '--keyring', cle, sig, chemin], check=False).returncode != 0:
         raise S.SocleErreur(f'liste des paires validées : signature de la clé de « {n} » refusée')
     return paires_analyser(open(chemin, encoding='utf-8').read(), n)
 

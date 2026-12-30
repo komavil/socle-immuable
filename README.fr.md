@@ -25,13 +25,11 @@ démarrage. Il ne s'installe pas seul : chaque appliance le contient déjà.
 | Machine virtuelle | VMware, Proxmox, Hyper-V, XCP-ng, KVM | non |
 | Formats | ISO, OVA, image USB | image USB (clé USB, SSD USB ou carte SD) |
 
-L'image Raspberry Pi est en préparation : [ce qui est prévu](docs/raspberry-pi.md). Le Raspberry Pi 5 n'est pas pris en charge.
+L'image Raspberry Pi est en préparation. Le Raspberry Pi 5 n'est pas pris en charge.
 
 ## Pour les développeurs
 
-- [Fonctionnement et construction](docs/technique.md)
-- [Suivi des correctifs de sécurité Debian](docs/veille-debian.md)
-- [Journal des versions](CHANGELOG.md) (en anglais)
+[Construire](docs/building.md) · [Journal des versions](CHANGELOG.md) (en anglais)
 
 Les fonctions communes aux applications elles-mêmes (connexion, sauvegarde, page des mises à jour) sont dans
 [ksocle-immuable-app](https://github.com/komavil/ksocle-immuable-app).

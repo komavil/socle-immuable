@@ -25,13 +25,11 @@ You do not install it alone: each appliance already contains it.
 | Virtual machine | VMware, Proxmox, Hyper-V, XCP-ng, KVM | no |
 | Formats | ISO, OVA, USB image | USB image (USB stick, USB SSD or SD card) |
 
-The Raspberry Pi image is in preparation: [what is planned](docs/raspberry-pi.md) (in French). Raspberry Pi 5 is not supported.
+The Raspberry Pi image is in preparation. Raspberry Pi 5 is not supported.
 
 ## For developers
 
-- [How it works, and how to build it](docs/technique.md) (in French)
-- [Tracking of Debian security fixes](docs/veille-debian.md) (in French)
-- [Changelog](CHANGELOG.md)
+[Build](docs/building.md) · [Changelog](CHANGELOG.md)
 
 The functions shared by the applications themselves (sign-in, backup, updates page) are in
 [ksocle-immuable-app](https://github.com/komavil/ksocle-immuable-app).

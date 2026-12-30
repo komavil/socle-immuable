@@ -649,7 +649,7 @@ def verifier_signature(fichier: str, sig: str) -> tuple[bool, str]:
         return False, 'signature absente'
     if not os.path.exists(PUBRING):
         return False, 'clé publique de l\'éditeur absente de l\'image'
-    p = run(['gpgv', '--keyring', PUBRING, sig, fichier], check=False)
+    p = run(['gpgv', '--ignore-time-conflict', '--keyring', PUBRING, sig, fichier], check=False)
     if p.returncode == 0:
         m = re.search(r'(?:using \w+ key|clé \w+) ([0-9A-F]{16,40})', p.stderr)
         return True, 'signature valide' + (f' (clé {m.group(1)[-16:]})' if m else '')
@@ -775,10 +775,37 @@ def smbios_ajouts() -> list[str]:
 LOADER_CONF_RE = re.compile(r'timeout \d{1,3}|console-mode [a-z0-9]+|editor no|auto-entries no|auto-firmware no|default (secours-|[a-z][a-z0-9-]*_)\*')
 
 
+PI_EMPREINTES = '/usr/lib/socle-immuable/raspberry-pi.sha256'
+
+
+def _pi_ecarts() -> list[str]:
+    """Raspberry Pi : son programme de démarrage lit la racine de l'ESP (config.txt, start4.elf, et recovery.bin ou autoboot.txt s'ils y
+    sont). Liste fermée ; RPI_EFI.fd garde ses réglages dans son propre fichier, seul son nom est contrôlé."""
+    connus: dict[str, set] = {}
+    for l in (lire(PI_EMPREINTES, '') or '').splitlines():
+        if l.strip() and not l.startswith('#'):
+            h, n = l.split(None, 1)
+            connus.setdefault(n.lower(), set()).add(h)
+    if not connus:                                    # socle amd64
+        return []
+    out = []
+    for d in ('', 'overlays/'):
+        for e in sorted(os.scandir(f'{ESP}/{d}') if os.path.isdir(f'{ESP}/{d}') else (), key=lambda e: e.name):
+            n = d + e.name
+            if e.is_dir(follow_symlinks=False):
+                if d or e.name.lower() not in ('efi', 'loader', 'socle', 'overlays'):
+                    out.append(f'{n}/')
+            elif not e.is_file(follow_symlinks=False) or n.lower() not in connus:
+                out.append(n)
+            elif n.lower() != 'rpi_efi.fd' and sha256_fichier(e.path) not in connus[n.lower()]:
+                out.append(f'{n} (différent du fichier livré)')
+    return out
+
+
 def esp_ecarts(app: str) -> list[str]:
     """Fichiers de l'ESP qui peuvent changer ce qui démarre sans être du socle : liste fermée. Sans Secure Boot, rien
     n'empêche de les poser disque en main ; ce contrôle les fait voir (étude, « Limites »)."""
-    out, sums = [], {}
+    out, sums = _pi_ecarts(), {}
     chargeurs = {f'efi/boot/boot{EFI_ARCH}.efi', f'efi/systemd/{CHARGEUR}'}
     for racine, dossiers, fichiers in os.walk(ESP):
         rel = os.path.relpath(racine, ESP)
@@ -844,6 +871,7 @@ def _redemarrage_auto_permis() -> bool:
 
 def integrite(planifie: bool = False, verrou_tenu: bool = False) -> dict:
     """verrou_tenu : l'appelant tient déjà le verrou des mises à jour (et n'écrit rien) ; l'ESP est alors contrôlée elle aussi."""
+    noter_heure()
     t0 = time.time()
     e = etat_initramfs()
     cf = app_conf()
@@ -2329,7 +2357,22 @@ def _motif_arret() -> str:
     return 'arrêt ou redémarrage'
 
 
+HEURE = f'{ETAT_SOCLE}/heure'
+
+
+def noter_heure() -> None:
+    """Heure gardée sur le disque de données (date du fichier), toutes les heures et à l'arrêt : l'initramfs la remet sur une machine sans
+    horloge sauvegardée (Raspberry Pi)."""
+    if os.uname().machine == 'aarch64' and os.path.ismount(DONNEES):
+        try:
+            ecrire_atomique(HEURE, '')
+        except OSError as e:
+            journal(f'heure non gardée : {e}', 'err')
+
+
 def config_sauver(motif: str = 'arret') -> dict:
+    if motif == 'arret':
+        noter_heure()
     try:
         if motif == 'arret':
             _voies().resynchroniser()

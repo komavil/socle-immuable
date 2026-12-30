@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Scripts de construction : syntaxe, refus avant tout travail. Rien n'est construit."""
+import os
 import subprocess
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def test_version_invalide_ou_sans_root_refusee():
     r = lancer('construction/build-socle.sh', '1.0')
     assert r.returncode == 2 and 'x.y.z' in r.stderr
     r = lancer('construction/build-socle.sh', '0.0.1', '--sans-signature')
-    assert r.returncode != 0 and 'root' in r.stderr
+    assert r.returncode != 0 and ('root' if os.geteuid() else 'sudo') in r.stderr
 
 
 def test_assembler_factorise_et_controle_avant_dassembler():

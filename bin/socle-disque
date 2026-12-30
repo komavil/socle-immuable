@@ -106,6 +106,10 @@ if [ "$ACTION" = ecrire-images ] || [ "$ACTION" = reparer-images ]; then
   for f in "$UKI" "$BOOT" "$DSOCLE/SHA256SUMS" "$DSOCLE/SHA256SUMS.gpg"; do
     [ -f "$f" ] || { echo "fichier absent : $f" >&2; exit 1; }
   done
+  PI=""
+  if [ "$EFI_ARCH" = aa64 ]; then
+    PI="$DSOCLE/raspberry-pi.tar"; [ -f "$PI" ] || { echo "fichier absent : $PI" >&2; exit 1; }
+  fi
   [ "$SECOURS" = 0 ] || { echo "--secours : le dépannage est une entrée du support d'installation (ISO)" >&2; exit 2; }
   uu() { local b; b="$(basename "$1" "$2")"; echo "${b##*_}"; }
   S1="$(uu "${SR[0]}" .root.raw)"; S2="$(uu "${SV[0]}" .verity.raw)"
@@ -162,6 +166,8 @@ if [ "$ACTION" = ecrire-images ] || [ "$ACTION" = reparer-images ]; then
   install -m 0644 "$BOOT" "$M/EFI/BOOT/BOOT${EFI_ARCH^^}.EFI"
   install -m 0644 "$BOOT" "$M/EFI/systemd/$CHARGEUR"
   install -m 0644 "$UKI" "$M/EFI/Linux/socle_${SVER}.efi"
+  # Raspberry Pi 4 : son programme de démarrage cherche ces fichiers à la racine de la même partition, puis lance le chargeur ci-dessus
+  [ -z "$PI" ] || tar --no-same-owner --no-same-permissions -C "$M" -xf "$PI"
   printf 'timeout 3\nconsole-mode keep\neditor no\nauto-entries no\nauto-firmware no\ndefault socle_*\n' > "$M/loader/loader.conf"
   for f in SHA256SUMS SHA256SUMS.gpg; do install -m 0644 "$DSOCLE/$f" "$M/socle/socle_${SVER}.$f"; done
   printf '%s\n' "$APP" > "$M/socle/produit"

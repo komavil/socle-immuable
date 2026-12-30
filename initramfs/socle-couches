@@ -134,7 +134,7 @@ couche_signataire()
 	# $1 = manifeste, $2 = signature → nom dont la clé (rangée dans le socle) a signé, ou rien
 	for _k in "$SOCLE_BAS"/usr/lib/socle-immuable/cles/*.gpg; do
 		[ -s "$_k" ] || continue
-		if "$COUCHE_GPGV" --homedir "$SOCLE/gnupg" --keyring "$_k" "$2" "$1" >/dev/null 2>&1; then
+		if "$COUCHE_GPGV" --ignore-time-conflict --homedir "$SOCLE/gnupg" --keyring "$_k" "$2" "$1" >/dev/null 2>&1; then
 			_n="${_k##*/}"
 			echo "${_n%.gpg}"
 			return 0
@@ -277,7 +277,7 @@ couche_verifier()
 		couche_raison="« $2 » inconnu de ce socle (aucune clé de publication à ce nom)"
 		return 1
 	fi
-	if ! "$COUCHE_GPGV" --homedir "$SOCLE/gnupg" --keyring "$_cle" "$_m.sig" "$_m" > "$SOCLE/manifeste/$1.gpgv.log" 2>&1; then
+	if ! "$COUCHE_GPGV" --ignore-time-conflict --homedir "$SOCLE/gnupg" --keyring "$_cle" "$_m.sig" "$_m" > "$SOCLE/manifeste/$1.gpgv.log" 2>&1; then
 		_autre="$(couche_signataire "$_m" "$_m.sig")" || _autre=""
 		if [ -n "$_autre" ]; then
 			couche_raison="image d'une autre origine : manifeste signé par la clé de « $_autre », la clé de « $2 » est exigée ici"
