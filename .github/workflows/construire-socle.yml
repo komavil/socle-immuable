@@ -44,10 +44,10 @@ jobs:
             -e V -e ARCH -e SOCLE_DEPOT="$GITHUB_REPOSITORY" -e SUDO_USER=root -e SUDO_UID="$(id -u)" -e SUDO_GID="$(id -g)" debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c bash -euc '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends mmdebstrap squashfs-tools gnupg zstd git debian-archive-keyring ca-certificates \
-              busybox python3-pytest python3-cryptography fdisk mtools dosfstools xz-utils openssl >/dev/null
+              busybox gpgv procps python3-pytest python3-pytest-xdist python3-cryptography fdisk mtools dosfstools xz-utils openssl >/dev/null
             git config --global --add safe.directory /w
             # essais écrits pour une machine amd64 ; ceux de l architecture simulent les deux
-            if [ "$ARCH" = amd64 ]; then python3 -m pytest -q -p no:cacheprovider tests; else python3 -m pytest -q -p no:cacheprovider tests/test_architecture.py; fi
+            if [ "$ARCH" = amd64 ]; then python3 -m pytest -q -p no:cacheprovider -n auto tests; else python3 -m pytest -q -p no:cacheprovider tests/test_architecture.py; fi
             construction/build-socle.sh "$V" --arch "$ARCH" --sans-signature --out /w/dist/socle'
           df -h /
           # fichiers de release : moins de 2 Gio chacun

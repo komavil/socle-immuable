@@ -8,7 +8,7 @@ et le compare, sans rien installer ni modifier :
 
 1. aux dépôts Debian 13 `trixie`, `trixie-updates` (https://deb.debian.org/debian) et `trixie-security`
    (https://security.debian.org/debian-security), composants `main` et `non-free-firmware`, index `Packages` des
-   architectures `amd64` et `all` : une version plus récente d'un paquet de l'image = mise à jour disponible ;
+   architectures `amd64` (ou `arm64`, --arch) et `all` : une version plus récente d'un paquet de l'image = mise à jour disponible ;
 2. au Debian Security Tracker (JSON complet) : quelles CVE la version disponible corrige, et avec quelle urgence ;
 3. à la liste des annonces DSA (Debian Security Advisory) tenue par l'équipe de sécurité.
 
@@ -77,7 +77,7 @@ URL_TRACKER = "https://security-tracker.debian.org/tracker/data/json"
 URL_DSA = "https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/DSA/list"
 FICHE = "https://security-tracker.debian.org/tracker/{id}"
 COMPOSANTS = ("main", "non-free-firmware")
-ARCHITECTURES = ("amd64", "all")
+ARCHITECTURES = ("amd64", "arm64")      # du socle, une par relevé (--arch) ; les paquets « all » sont lus avec
 TROUSSEAUX = ("/usr/share/keyrings/debian-archive-keyring.gpg", "/usr/share/keyrings/debian-archive-keyring.pgp")
 
 # bornes : tailles (octets) et durées (secondes)
@@ -104,8 +104,8 @@ _DSA = re.compile(r"^\[(\d{1,2} [A-Z][a-z]{2} \d{4})\] (DSA-\d{1,6}(?:-\d{1,3})?
 _CODENOM = re.compile(r"^[a-z]{3,20}$")
 _SIGNE = re.compile(r"-signed(-|$)")
 # image du noyau : le nom porte la version d'ABI (linux-image-6.12.48+deb13-amd64) ; une mise à jour est un AUTRE
-# paquet (linux-image-6.12.122+deb13-amd64), on compare donc par famille (même variante : amd64, cloud-amd64…)
-_NOYAU = re.compile(r"^linux-image-\d[a-z0-9.+~]*-((?:[a-z0-9]+-)?amd64)$")
+# paquet (linux-image-6.12.122+deb13-amd64), on compare donc par famille (même variante : amd64, cloud-amd64, arm64…)
+_NOYAU = re.compile(r"^linux-image-\d[a-z0-9.+~]*-((?:[a-z0-9]+-)?(?:amd64|arm64))$")
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
 
 
@@ -189,12 +189,14 @@ def sans_binnmu(v: str) -> str:
 
 
 # ====================================================================== SBOM
-def trouver_sbom(chemin: Path) -> Path:
-    """Fichier donné, ou dans un dossier le `paquets-socle-<version>.txt` de plus grande version."""
+def trouver_sbom(chemin: Path, arch: str = "amd64") -> Path:
+    """Fichier donné, ou dans un dossier le `paquets-socle-<version>.txt` de plus grande version (`arm64_` devant pour arm64, comme dans
+    la release)."""
+    prefixe = "" if arch == "amd64" else f"{arch}_"
     if chemin.is_dir():
-        candidats = [f for f in chemin.iterdir() if f.is_file() and re.fullmatch(r"paquets-socle-.+\.txt", f.name)]
+        candidats = [f for f in chemin.iterdir() if f.is_file() and re.fullmatch(prefixe + r"paquets-socle-.+\.txt", f.name)]
         if not candidats:
-            raise Erreur(f"SBOM : aucun fichier paquets-socle-<version>.txt dans {chemin}")
+            raise Erreur(f"SBOM : aucun fichier {prefixe}paquets-socle-<version>.txt dans {chemin}")
         meilleur = candidats[0]
         for f in candidats[1:]:
             if comparer(version_socle(f), version_socle(meilleur)) > 0:
@@ -206,7 +208,7 @@ def trouver_sbom(chemin: Path) -> Path:
 
 
 def version_socle(chemin: Path) -> str:
-    m = re.fullmatch(r"paquets-socle-(.+)\.txt", chemin.name)
+    m = re.fullmatch(r"(?:arm64_)?paquets-socle-(.+)\.txt", chemin.name)
     return propre(m.group(1), 60) if m else ""
 
 
@@ -503,7 +505,7 @@ def lire_packages(flux, depot: str, garder: set, noyau: bool, index: dict) -> in
 
 
 def charger_depot(cache: Cache, depot: str, base: str, garder: set, noyau: bool, index: dict, trousseaux: list[str],
-                  signature: bool, maintenant: datetime.datetime) -> dict:
+                  signature: bool, maintenant: datetime.datetime, architecture: str = "amd64") -> dict:
     """InRelease (signature, nom de code, validité) puis index Packages (empreinte SHA-256 d'InRelease)."""
     info = {"depot": depot, "url": f"{base}/dists/{depot}/", "date": "", "signature": "non vérifiée", "index": []}
     nom = f"{depot}_InRelease"
@@ -528,13 +530,13 @@ def charger_depot(cache: Cache, depot: str, base: str, garder: set, noyau: bool,
     info["date"] = propre(rel["date"], 40)
     info["inrelease"] = origine
     for comp in COMPOSANTS:
-        for arch in ARCHITECTURES:
+        for arch in (architecture, "all"):
             rel_chemin = next((c for c in (f"{comp}/binary-{arch}/Packages.xz", f"{comp}/binary-{arch}/Packages.gz")
                                if c in rel["sha256"]), None)
             if not rel_chemin:
-                if arch == "amd64":
+                if arch != "all":
                     raise Erreur(f"InRelease de {depot} : aucun index {comp}/binary-{arch}/Packages")
-                continue                                  # pas d'index « all » séparé : il est dans celui d'amd64
+                continue                                  # pas d'index « all » séparé : il est dans celui de l'architecture
             sha, taille = rel["sha256"][rel_chemin]
             if taille > MAX_INDEX:
                 raise Erreur(f"{depot} {rel_chemin} : {taille >> 20} Mio annoncés, au-delà de la borne")
@@ -911,7 +913,7 @@ def ecrire_json(chemin: Path, rapport: dict) -> None:
 # ====================================================================== programme
 def executer(o, cache: Cache) -> dict:
     """Tout le relevé ; rend le rapport (clé `code` : 0, 1 ou 2). Lève Erreur si le SBOM est inutilisable."""
-    f_sbom = trouver_sbom(o.sbom)
+    f_sbom = trouver_sbom(o.sbom, o.arch)
     sbom = lire_sbom(f_sbom)
     release = o.release
     depots = [(release, o.miroir), (f"{release}-updates", o.miroir), (f"{release}-security", o.miroir_securite)]
@@ -923,7 +925,7 @@ def executer(o, cache: Cache) -> dict:
     for depot, base in depots:
         try:
             info = charger_depot(cache, depot, base, garder, noyau, index, trousseaux, not o.sans_signature,
-                                 maintenant)
+                                 maintenant, o.arch)
             sources.append({"nom": f"dépôt {depot}", "url": info["url"],
                             "detail": f"InRelease du {info['date']}, signature {info['signature']}",
                             "index": info["index"]})
@@ -972,7 +974,7 @@ def executer(o, cache: Cache) -> dict:
         code = 0
     return {"outil": "veille-debian", "version_outil": VERSION,
             "verifie": datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %z"),
-            "sbom": f_sbom.name, "socle": version_socle(f_sbom), "release": release, "hors_ligne": cache.hors_ligne,
+            "sbom": f_sbom.name, "socle": version_socle(f_sbom), "architecture": o.arch, "release": release, "hors_ligne": cache.hors_ligne,
             "strict": bool(o.strict), "sources": sources, "resume": resume, "correctifs": entrees,
             "absents": absents, "avertissements": avertissements, "erreurs": erreurs, "code": code}
 
@@ -983,6 +985,7 @@ def main(argv=None) -> int:
                     "récente, correctifs de sécurité (CVE, DSA) à part. Code 0 = rien, 1 = correctifs, 2 = erreur.")
     a.add_argument("--sbom", type=Path, required=True,
                    help="paquets-socle-<version>.txt, ou un dossier (le fichier de plus grande version est pris)")
+    a.add_argument("--arch", choices=ARCHITECTURES, default="amd64", help="architecture du socle relevé (défaut : amd64)")
     a.add_argument("--json", type=Path, help="écrit aussi le rapport en JSON dans ce fichier")
     a.add_argument("--cache", type=Path, help="dossier où garder les téléchargements (requêtes conditionnelles "
                                               "ensuite) ; sans lui, dossier temporaire jeté")

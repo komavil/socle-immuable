@@ -13,6 +13,8 @@ socle ? Il compare la liste des paquets du socle publié (`paquets-socle-<v>.txt
 outils/veille-debian.py --sbom dist/socle-0.0.1 --cache ~/.cache/veille-debian --json veille.json
 ```
 
+Socle arm64 : `--arch arm64`, avec le fichier `arm64_paquets-socle-<version>.txt` de la release (ou son dossier) ; sans cette option, amd64.
+
 | Code | Sens | Suite |
 |---|---|---|
 | 0 | aucun correctif de sécurité disponible | rien |
@@ -23,7 +25,7 @@ Rien de la machine ne part : seuls des fichiers publics entiers sont télécharg
 
 ## De nuit
 
-`.github/workflows/veille-debian.yml`, à 2 h 37 (Paris) : relevé, ticket `veille-debian` créé ou tenu à jour, socle
+`.github/workflows/veille-debian.yml`, à 2 h 37 (Paris) : un relevé par architecture publiée, ticket `veille-debian` créé ou tenu à jour, socle
 candidat construit (amd64 et arm64) **non signé** et gardé 7 jours en artefact. Il ne publie jamais. GitHub ne lance un flux planifié que
 depuis la branche par défaut et le désactive après 60 jours sans activité du dépôt : absence de rapport récent = vérifier
 l'onglet Actions.

@@ -2,7 +2,6 @@
 """amd64 et arm64 : chaque machine ne lit, n'accepte et n'écrit que son architecture ; les noms d'amd64 ne changent pas."""
 import importlib.util
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -172,15 +171,23 @@ def test_noms_publies(tmp_path):
     assert subprocess.run([s, 'riscv64', tmp_path], capture_output=True).returncode == 2
 
 
-def test_construction_native_seulement(tmp_path):
-    autre, sienne = ('amd64', 'arm64') if platform.machine() == 'aarch64' else ('arm64', 'amd64')
-    b = ICI / 'construction'
-    for a in ([b / 'build-socle.sh', '0.0.3', '--sans-signature'], [b / 'construire.sh', 'assembler', '--sortie', tmp_path / 'x']):
-        r = subprocess.run([*a, '--arch', autre], capture_output=True, text=True)
-        assert r.returncode == 2 and 'à construire sur une machine' in r.stderr, r.stderr
-        r = subprocess.run([*a, '--arch', sienne], capture_output=True, text=True)
-        assert 'à construire sur une machine' not in r.stderr
-    assert not (tmp_path / 'x').exists()
+@pytest.mark.parametrize('script,debut,sortie', [('build-socle.sh', '# nom Debian de l\'architecture', ''),
+                                                 ('construire.sh', 'case "$(uname -m)" in', 'ETAPE=assembler')])
+def test_construction_native_seulement(script, debut, sortie):
+    """Contrôle joué à part, machine simulée : le script entier, lancé en root, construirait vraiment."""
+    t = (ICI / 'construction' / script).read_text()
+    avant = t[:t.index(debut)]
+    f = t[t.index(debut):t.index('[ "$(id -u)" = 0 ] ||')]
+    if script == 'construire.sh':
+        for a, formats, code in (('arm64', '', 0), ('arm64', 'usb', 0), ('arm64', 'iso,usb', 2), ('arm64', 'ova', 2), ('amd64', '', 0)):
+            m = 'aarch64' if a == 'arm64' else 'x86_64'
+            r = subprocess.run(['bash', '-euc', f'uname() {{ echo {m}; }}\nARCH={a}\nFORMATS={formats}\n{sortie}\n{f}\necho "$FORMATS"'], capture_output=True, text=True)
+            assert r.returncode == code and (code or r.stdout.strip() == (formats or {'arm64': 'usb', 'amd64': 'iso,usb,ova'}[a])), (a, formats, r)
+    assert 'install -d' not in avant and 'mkdir' not in avant          # rien d'écrit avant ce contrôle
+    for machine, a, code in (('x86_64', 'amd64', 0), ('aarch64', 'arm64', 0), ('x86_64', 'arm64', 2), ('aarch64', 'amd64', 2), ('x86_64', 'riscv64', 2)):
+        r = subprocess.run(['bash', '-euc', f'uname() {{ echo {machine}; }}\nARCH={a}\nFORMATS=\n{sortie}\n{f}'], capture_output=True, text=True)
+        assert r.returncode == code, (machine, a, r.stderr)
+        assert code == 0 or a == 'riscv64' or f'--arch {a} : à construire sur une machine' in r.stderr
 
 
 def test_couche_d_un_socle_d_une_autre_architecture_refusee(tmp_path):

@@ -12,7 +12,7 @@ machine**. Aucun contournement de signature, d'empreinte, de paire ou d'ancienne
 | Demande de redémarrage tuée avec l'unité qui la lance | haute | corrigé, la demande est attendue |
 | Service compromis : root écrit où il veut pendant la préparation (`.socle-init` remplacé par un lien) | haute | corrigé, la préparation n'écrit plus sur le disque de données |
 | Socle non prouvé et appli que l'ancien socle refuse : machine sans appli | haute | corrigé, paire avec l'ancien socle exigée |
-| kstore HA : DRBD actif des deux côtés après un soft-reboot | haute | voie à ne jamais déclarer (`README.md`) |
+| kstore HA : DRBD actif des deux côtés après un soft-reboot | haute | voie à ne jamais déclarer (`docs/technique.md`) |
 | Microcode et micrologiciels changés, soft-reboot dit réussi | moyenne | corrigé, archive de chaque fabricant comparée |
 | Essai perdu quand la voie courte est refusée ou tuée | moyenne | corrigé, essai rendu |
 | Mémoire de `kexec` fausse, cartes réseau non revenues | moyenne | corrigé |

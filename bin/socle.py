@@ -1306,7 +1306,7 @@ def lier_donnees(forcer: bool = False) -> dict:
 # où l'appli le lit et l'écrit, et sur la partition de configuration (disque système), qui fait foi. Qui écrit le disque
 # de données machine éteinte (disque rattaché à une autre VM, copie modifiée) ne peut plus choisir ce mot de passe : au
 # démarrage suivant, la copie qui fait foi est remise et l'écart est signalé (revue T-13). L'administrateur légitime
-# garde le sien : rien n'est jamais bloqué. Limite : qui écrit aussi le disque système n'est pas arrêté (README).
+# garde le sien : rien n'est jamais bloqué. Limite : qui écrit aussi le disque système n'est pas arrêté (docs/technique.md).
 SCEAU_NOM_RE = re.compile(r'^[a-z][a-z0-9-]{0,31}$')
 SCEAU_MAX = 1 << 20
 # comptes, jetons et réglages de connexion de l'appli (ksocle.sceau). L'image d'appli qui les scelle le déclare dans son

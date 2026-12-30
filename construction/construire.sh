@@ -39,8 +39,7 @@
 #                les disques par « qemu-img convert -O vmdk -o subformat=streamOptimized » et réunit OVF, manifeste
 #                SHA-256 et disques dans un tar USTAR, dans l'ordre de DSP0243 § 5.3 ; ovftool n'est pas utilisé)
 #       bruts    DIR/<app>-<v>-systeme.img.xz, DIR/<app>-<v>-donnees.img.xz   (Proxmox, KVM ; Hyper-V après conversion)
-#       Noms : <app>-<v>-<arch>.iso, <app>-<v>-usb-<arch>.img.xz ; <app>-<v>.ova, -systeme.img.xz et -donnees.img.xz pour amd64,
-#       <app>-<v>-arm64.ova, -systeme-arm64.img.xz et -donnees-arm64.img.xz pour arm64. L'architecture est celle du socle.
+#       arm64 (Raspberry Pi, docs/raspberry-pi.md) : <app>-<v>-usb-arm64.img.xz seulement. L'architecture est celle du socle.
 # --arch amd64|arm64 (défaut : celle de cette machine, la seule qui se construise ici ; construction native) ; « artefacts » et « disques »
 # (image unique) : amd64 seulement.
 # Root requis (chroot, losetup, mount). Paquets hôtes : squashfs-tools fdisk dosfstools e2fsprogs xorriso mtools.
@@ -49,7 +48,7 @@ set -euo pipefail
 ECRAN="quiet loglevel=3 splash plymouth.ignore-serial-consoles vt.global_cursor_default=0"
 ICI="$(cd "$(dirname "$0")/.." && pwd)"
 ETAPE="${1:-}"; shift || true
-R="" OUT="" DISQUE_GO=8 DONNEES_GO=4 USB_GO=12 SECOURS_GO="" ISO_EXTRA="" DSOCLE="" DAPPLI="" FORMATS=iso,usb,ova OVF="" CLE_SOCLE="" ARCH=""
+R="" OUT="" DISQUE_GO=8 DONNEES_GO=4 USB_GO=12 SECOURS_GO="" ISO_EXTRA="" DSOCLE="" DAPPLI="" FORMATS="" OVF="" CLE_SOCLE="" ARCH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --racine) R="$2"; shift 2 ;;
@@ -75,6 +74,8 @@ case "$(uname -m)" in
 esac
 ARCH="${ARCH:-$NATIVE}"; CHARGEUR="systemd-boot$EFI_ARCH.efi"
 [ "$ARCH" = "$NATIVE" ] || { echo "--arch $ARCH : à construire sur une machine $ARCH (celle-ci : $NATIVE)" >&2; exit 2; }
+FORMATS="${FORMATS:-$([ "$ARCH" = arm64 ] && echo usb || echo iso,usb,ova)}"
+[ "$ETAPE:$ARCH" != assembler:arm64 ] || [ "$FORMATS" = usb ] || { echo "arm64 : image USB seulement (--formats usb), pas $FORMATS" >&2; exit 2; }
 case "$ETAPE:$ARCH" in artefacts:arm64|disques:arm64) echo "image unique : amd64 seulement (arm64 : deux images)" >&2; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "à lancer en root" >&2; exit 1; }
 [ -n "$OUT" ] || { echo "--sortie requis" >&2; exit 2; }
@@ -247,8 +248,8 @@ if [ "$ETAPE" = assembler ]; then
   if veut ova || veut bruts; then
     image "$N-systeme.img" "$DISQUE_GO" ecrire-images "${A[@]}" --donnees 0
     image "$N-donnees.img" "$DONNEES_GO" donnees --label "$LABEL"
-    ! veut ova || python3 -I "$OVF" --version "$AV" --systeme "$N-systeme.img" --donnees "$N-donnees.img" --sortie "$N$S.ova" ${S:+--arch "$ARCH"}
-    if veut bruts; then comprimer "$N-systeme.img" "$N-systeme$S.img.xz"; comprimer "$N-donnees.img" "$N-donnees$S.img.xz"
+    ! veut ova || python3 -I "$OVF" --version "$AV" --systeme "$N-systeme.img" --donnees "$N-donnees.img" --sortie "$N.ova"
+    if veut bruts; then comprimer "$N-systeme.img" "$N-systeme.img.xz"; comprimer "$N-donnees.img" "$N-donnees.img.xz"
     else rm -f "$N-systeme.img" "$N-donnees.img"; fi
   fi
   printf '%s:%s\n' "$SV" "$AV" > "$OUT/PAIRE"

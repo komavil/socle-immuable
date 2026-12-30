@@ -3,7 +3,7 @@
 # Socle « OS immuable » — construction de l'image du socle SEUL, commune à tous les produits : Debian 13, noyau,
 # micrologiciels, initramfs, UKI, systemd, Python et ses paquets communs, outils du socle. Aucun produit dedans :
 # l'appli (ksocle, code et paquets d'un produit) est une seconde image, construite par construire-couche.sh et
-# superposée au socle par l'initramfs (voir README.md, « Deux images : socle et appli »).
+# superposée au socle par l'initramfs (voir docs/technique.md, « Deux images : socle et appli »).
 #
 # Livrables (dans --out, défaut dist/socle-<v>) — ce sont les fichiers d'une mise à jour, publiés tels quels :
 #   socle_<v>_<uuid>.root.raw     image du socle (squashfs), UUID = 128 premiers bits de l'empreinte racine

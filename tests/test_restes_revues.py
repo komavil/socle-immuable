@@ -409,7 +409,7 @@ def test_crochet_en_echec_rien_n_est_reecrit_et_reprise(socle):
 # ------------------------------------------------------------------------------------------- N1-6
 def test_plus_de_mode_maintenance():
     """Remplacé par l'accès système : ni commande, ni compte, ni texte restant."""
-    for f in ('bin/socle.py', 'bin/socle_console.py', 'bin/socle_messages.py', 'README.md'):
+    for f in ('bin/socle.py', 'bin/socle_console.py', 'bin/socle_messages.py', 'docs/technique.md'):
         if (ICI / f).exists():                      # copie du socle sans la console d'administration
             x = (ICI / f).read_text().lower()
             assert 'mode maintenance' not in x and 'maintenance mode' not in x and 'maintenance_ouvrir' not in x and 'maintenance-ouvrir' not in x, f

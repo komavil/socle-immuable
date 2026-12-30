@@ -13,7 +13,7 @@ une machine** (systemd, EFI, cluster DRBD).
 | Fichier d'essai abîmé, sortie de crochet hors UTF-8 : erreur Python, ni alerte ni nouvel essai | basse | corrigé | `test_essai_ou_sortie_de_crochet_illisibles` |
 | Bascule choisie par l'administrateur reportée par un « nettoyage » en cours | basse | corrigé : arrêt déjà en cours reconnu avant tout report | `test_mise_en_service_ou_arret_pendant_laccord_appli_laissee_fermee` |
 | Trois modifications volontaires du code passaient les tests | basse | corrigé : tests qui exécutent le code | les précédents, `test_ecriture_commencee_pendant_laccord` |
-| `--motif demande` non documenté | basse | corrigé (`README.md`) | |
+| `--motif demande` non documenté | basse | corrigé (`docs/technique.md`) | |
 
 Second tour, sur les corrections (aucun défaut haut ni moyen) :
 

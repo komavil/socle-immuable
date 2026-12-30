@@ -156,6 +156,29 @@ def veille(tmp_path, cle, monkeypatch):
     return lancer
 
 
+def test_socle_arm64_compare_aux_index_arm64(veille, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(V, 'COMPOSANTS', ('main',))
+    toile, arm = veille.toile, {}
+    for url, corps in toile.f.items():                     # mêmes dépôts, publiés pour arm64 seulement
+        if url.endswith('/InRelease'):
+            d = url.split('/')[-2]
+            x = lzma.compress(DEPOTS[d].replace('amd64', 'arm64').encode())
+            sha = hashlib.sha256(x).hexdigest()
+            arm[f'{url.removesuffix("InRelease")}main/binary-arm64/by-hash/SHA256/{sha}'] = x
+            arm[url] = veille.cle(f'Codename: {d}\nDate: Mon, 28 Dec 2026 08:00:00 UTC\nValid-Until: Sat, 01 Jan 2050 00:00:00 UTC\n'
+                                         f'Acquire-By-Hash: yes\nSHA256:\n {sha} {len(x)} main/binary-arm64/Packages.xz\n')
+    toile.f.update(arm)
+    (tmp_path / 'arm64_paquets-socle-0.0.1.txt').write_text(SBOM.replace('amd64', 'arm64'))
+    a = ['--sbom', str(tmp_path), '--json', str(tmp_path / 'r.json'), '--cache', str(tmp_path / 'c'), '--trousseau', veille.cle.trousseau]
+    assert V.main([*a, '--arch', 'arm64']) == 1
+    r = json.loads((tmp_path / 'r.json').read_text())
+    assert (r['architecture'], r['socle'], r['erreurs']) == ('arm64', '0.0.1', [])
+    noyau = next(e for e in r['correctifs'] if e['source'] == 'linux')
+    assert noyau['binaires'][0]['remplace_par'] == 'linux-image-6.12.57+deb13-arm64'
+    assert V.main(a) == 2                                  # liste d'arm64 jamais prise pour celle d'amd64
+    assert 'aucun fichier paquets-socle-' in capsys.readouterr().err
+
+
 def test_correctifs_de_securite_et_simples_versions(veille, capsys):
     code, r = veille()
     assert code == 1 and r['socle'] == '0.0.1' and r['erreurs'] == []

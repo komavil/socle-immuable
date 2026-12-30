@@ -35,7 +35,8 @@ jobs:
           v="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
           v="${v#v}"
           echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::aucun socle publié (dernière release : « $v »)"; exit 1; }
-          gh release download "v$v" -R "$GITHUB_REPOSITORY" -p "paquets-socle-$v.txt"
+          gh release download "v$v" -R "$GITHUB_REPOSITORY" -p "*paquets-socle-$v.txt"
+          [ -f "paquets-socle-$v.txt" ] || { echo "::error::paquets-socle-$v.txt absent de la release"; exit 1; }
           echo "candidat=${v%.*}.$(( ${v##*.} + 1 ))" >> "$GITHUB_OUTPUT"
       - id: veille
         name: Comparaison aux dépôts Debian et au Security Tracker
@@ -44,7 +45,14 @@ jobs:
           code=0
           docker run --rm -v "$PWD:/w" -w /w debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 sh -ec '
             apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 gpgv ca-certificates debian-archive-keyring >/dev/null
-            exec python3 -I outils/veille-debian.py --sbom /w --json /w/veille-debian.json' > rapport.txt || code=$?
+            # un relevé par architecture publiée ; le code le plus grave l emporte (2 : relevé incomplet)
+            code=0
+            for a in amd64 arm64; do
+              [ "$a" = amd64 ] || ls "/w/${a}_paquets-socle-"*.txt >/dev/null 2>&1 || continue
+              c=0; echo "Socle $a"; python3 -I outils/veille-debian.py --arch "$a" --sbom /w --cache /tmp/cache --json "/w/veille-debian-$a.json" || c=$?
+              [ "$c" -le "$code" ] || code=$c
+            done
+            exit "$code"' > rapport.txt || code=$?
           cat rapport.txt
           { echo '```'; head -c 60000 rapport.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           echo "code=$code" >> "$GITHUB_OUTPUT"
@@ -55,7 +63,7 @@ jobs:
           name: veille-debian
           path: |
             rapport.txt
-            veille-debian.json
+            veille-debian-*.json
           retention-days: 30
           if-no-files-found: ignore
   signaler:
