@@ -1,0 +1,7 @@
+[Unit]
+Description=Socle immuable : redémarrage « nettoyage » planifié (écritures système en RAM effacées)
+ConditionKernelCommandLine=boot=socle
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/socle nettoyage --motif planifie

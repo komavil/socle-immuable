@@ -1,0 +1,31 @@
+# Socle immuable : choix de la configuration au démarrage, AVANT que quoi que ce soit ne l'applique. Les versions gardées sur la machine sont
+# montrées sur tty1 et sur le port série ; la dernière est présélectionnée et prise après le délai réglé (10 s par défaut). Une version plus
+# ancienne choisie devient la dernière version signée ; l'unité de configuration de l'appli, ordonnée After= celle-ci, l'applique dans ce
+# même démarrage : aucun redémarrage.
+# Unité du tout début (systemd.unit(5) : sans DefaultDependencies=, les services ordinaires attendent sysinit.target, donc la fin du menu) ;
+# avant network-pre.target (systemd.special(7) : rien du réseau n'est encore réglé). Après la reprise d'un essai réseau interrompu.
+[Unit]
+Description=Socle immuable : choix de la configuration au démarrage
+DefaultDependencies=no
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+After=local-fs.target systemd-tmpfiles-setup.service systemd-udev-trigger.service systemd-vconsole-setup.service keyboard-setup.service socle-console-reprise.service plymouth-start.service
+Before=network-pre.target sysinit.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/socle demarrage-choix
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=no
+TTYVHangup=no
+TimeoutStartSec=20min
+
+[Install]
+WantedBy=sysinit.target

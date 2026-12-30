@@ -1,0 +1,18 @@
+# Socle immuable : ce que le démarrage doit dire à l'administrateur (dernière copie de la configuration avant l'arrêt en échec, version
+# refusée, choix du menu non repris), une fois l'appli lancée : au moment du menu, elle ne peut encore recevoir aucune alerte.
+[Unit]
+Description=Socle immuable : alertes de configuration du démarrage
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+After=multi-user.target
+RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/socle demarrage-alertes
+TimeoutStartSec=2min
+
+[Install]
+WantedBy=multi-user.target

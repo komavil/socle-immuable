@@ -1,0 +1,11 @@
+# Socle immuable : comparaison des réglages en service, 30 s après la fin du démarrage puis toutes les 5 min.
+[Unit]
+Description=Socle immuable : comparaison périodique des réglages en service
+ConditionKernelCommandLine=boot=socle
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=multi-user.target

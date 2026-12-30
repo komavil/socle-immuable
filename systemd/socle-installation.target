@@ -1,0 +1,10 @@
+# Socle immuable : cible de démarrage du support d'installation (ISO), « systemd.unit=socle-installation.target » de la
+# ligne de commande de l'UKI d'installation. L'installateur seul : aucun service de l'appli (multi-user.target) ne part,
+# sinon ses échecs, faute de configuration, recouvrent les questions sur tty1.
+[Unit]
+Description=Socle immuable : support d'installation
+Requires=basic.target
+Wants=socle-installateur.service
+After=basic.target
+Conflicts=rescue.service rescue.target
+AllowIsolate=yes

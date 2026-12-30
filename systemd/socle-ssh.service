@@ -1,0 +1,15 @@
+# Serveur SSH de l'accès système. Jamais activé : seul « socle acces-ouvrir --ssh » le lance, sur une configuration écrite en RAM.
+[Unit]
+Description=Socle immuable : accès SSH de root (ouvert par l'administrateur)
+ConditionPathExists=/run/socle/ssh/sshd_config
+After=network.target
+
+[Service]
+Type=notify
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+ExecStart=/usr/sbin/sshd -D -f /run/socle/ssh/sshd_config
+# arrêt : plus de nouvelle connexion ; les sessions ouvertes vont à leur terme
+KillMode=process
+Restart=on-failure
+RestartSec=2

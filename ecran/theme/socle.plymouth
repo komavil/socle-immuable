@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=socle
+Description=Démarrage et arrêt des appliances du socle immuable
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/socle
+ScriptFile=/usr/share/plymouth/themes/socle/socle.script

@@ -1,0 +1,20 @@
+[Unit]
+Description=Socle immuable : réinitialisation demandée par l'administrateur
+DefaultDependencies=no
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+ConditionPathExists=/run/socle/conf/reinit.json
+After=local-fs.target systemd-tmpfiles-setup.service systemd-journald.socket
+Before=socle-console-reprise.service socle-config-choix.service network-pre.target sysinit.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/socle reinit-appliquer
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=sysinit.target

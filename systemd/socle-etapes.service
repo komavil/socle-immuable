@@ -1,0 +1,19 @@
+[Unit]
+Description=Socle immuable : étapes du démarrage envoyées à l'écran
+DefaultDependencies=no
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+After=plymouth-start.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/socle etapes
+# quoi qu'il arrive à ce service, l'écran est rendu à la console : le démarrage n'attend jamais l'affichage
+ExecStopPost=-/usr/bin/plymouth quit --retain-splash
+TimeoutStopSec=10
+
+[Install]
+WantedBy=sysinit.target

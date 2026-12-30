@@ -1,0 +1,17 @@
+# Socle immuable : arbre dm-verity de la nouvelle version.
+[Transfer]
+ProtectVersion=%A
+Verify=@VERIFY@
+
+[Source]
+Type=@SOURCE_TYPE@
+Path=@SOURCE@
+MatchPattern=@APP@_@v_@u.verity.raw
+
+[Target]
+Type=partition
+Path=@DISQUE@
+MatchPattern=@APP@_@v_verity
+MatchPartitionType=root-verity
+PartitionFlags=0
+ReadOnly=1

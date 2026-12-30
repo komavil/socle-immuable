@@ -1,0 +1,231 @@
+{
+ "bomFormat": "CycloneDX",
+ "specVersion": "1.5",
+ "version": 1,
+ "metadata": {
+  "component": {
+   "type": "application",
+   "name": "socle",
+   "bom-ref": "socle"
+  }
+ },
+ "vulnerabilities": [
+  {
+   "id": "CVE-2026-148636",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_present",
+    "detail": "Seul perl-base est installé : les modules visés (Module::Load, CPAN::Meta::YAML), livrés par perl-modules, sont absents de l'image."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/perl@5.40.1-6%2Bdeb13u1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-151128",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_present",
+    "detail": "Seul perl-base est installé : les modules visés (Module::Load, CPAN::Meta::YAML), livrés par perl-modules, sont absents de l'image."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/perl@5.40.1-6%2Bdeb13u1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-151129",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_present",
+    "detail": "Seul perl-base est installé : les modules visés (Module::Load, CPAN::Meta::YAML), livrés par perl-modules, sont absents de l'image."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/perl@5.40.1-6%2Bdeb13u1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-137717",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_present",
+    "detail": "Code du serveur KDC (src/kdc/kdc_preauth.c) : krb5kdc n'est pas installé, seules les bibliothèques clientes le sont."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/krb5@1.21.3-5%2Bdeb13u2"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-144714",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_reachable",
+    "detail": "Fonction de parcours des domaines (walk_rtree.c) appelée par un KDC ; aucun KDC installé. Côté client, les noms de domaine viennent de la configuration de l'administrateur."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/krb5@1.21.3-5%2Bdeb13u2"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-144715",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_reachable",
+    "detail": "Chiffrement des clés de la base du KDC (lib/kdb/encrypt_key.c) : ni krb5kdc ni kadmind installés, aucune base de KDC."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/krb5@1.21.3-5%2Bdeb13u2"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-144713",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "requires_configuration",
+    "detail": "Exige des règles « auth_to_local RULE: » dans krb5.conf : l'image n'en contient aucune et l'appli n'en écrit pas."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/krb5@1.21.3-5%2Bdeb13u2"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2025-8941",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "requires_configuration",
+    "detail": "Module pam_namespace : cité dans aucun fichier de /etc/pam.d, /usr/lib/pam.d ni /usr/share/pam-configs."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/pam@1.7.0-5"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-63349",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_reachable",
+    "detail": "Concerne anyio.run_process et open_process : appelés ni par l'appli, ni par ksocle, ni par un paquet Python de l'image."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/python-anyio@4.8.0-3"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-63374",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_reachable",
+    "detail": "Exige un nom d'hôte non ASCII. Seul httpcore ouvre des connexions par anyio, et httpx lui passe toujours un nom déjà converti en ASCII selon IDNA 2008 (httpx/_urlparse.py, encode_host)."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/python-anyio@4.8.0-3"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-128089",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_reachable",
+    "detail": "Lecture du texte d'un enregistrement WKS : aucun code de l'image ne lit d'enregistrement WKS (seul email_validator, et kertivo pour des mises à jour TXT, importent dnspython)."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/dnspython@2.7.0-1%2Bdeb13u1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-151656",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "requires_configuration",
+    "detail": "Exige le module omusrmsg : sa ligne est retirée de /etc/rsyslog.conf à la construction, qui s'arrête s'il est encore configuré."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/rsyslog@8.2504.0-1%2Bdeb13u2"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-117610",
+   "analysis": {
+    "state": "resolved",
+    "detail": "Corrigé dans le paquet libexpat1 refait pour le socle (correctif amont repris, suffixe +socle1)."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/expat@2.9.0-1~deb13u1%2Bsocle1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-118370",
+   "analysis": {
+    "state": "resolved",
+    "detail": "Corrigé dans le paquet libexpat1 refait pour le socle (correctif amont repris, suffixe +socle1)."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/expat@2.9.0-1~deb13u1%2Bsocle1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-137992",
+   "analysis": {
+    "state": "resolved",
+    "detail": "Corrigé dans le paquet libexpat1 refait pour le socle (correctif amont repris, suffixe +socle1)."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/expat@2.9.0-1~deb13u1%2Bsocle1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-141595",
+   "analysis": {
+    "state": "resolved",
+    "detail": "Corrigé dans le paquet libexpat1 refait pour le socle (correctif amont repris, suffixe +socle1)."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/expat@2.9.0-1~deb13u1%2Bsocle1"
+    }
+   ]
+  },
+  {
+   "id": "CVE-2026-141596",
+   "analysis": {
+    "state": "not_affected",
+    "justification": "code_not_reachable",
+    "detail": "Exige une analyse suspendue puis reprise (XML_ResumeParser) : ni Python 3.13 ni dbus-daemon n'appellent cette fonction."
+   },
+   "affects": [
+    {
+     "ref": "pkg:deb/debian/expat@2.9.0-1~deb13u1%2Bsocle1"
+    }
+   ]
+  }
+ ]
+}

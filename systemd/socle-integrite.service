@@ -1,0 +1,11 @@
+[Unit]
+Description=Socle immuable : contrôle d'intégrité (image, ESP, disque de données)
+ConditionKernelCommandLine=boot=socle
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=-/usr/sbin/socle integrite --planifie
+# un contrôle bloqué ne doit pas empêcher les suivants (revue de sécurité S1-01)
+TimeoutStartSec=1h

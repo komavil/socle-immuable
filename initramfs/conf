@@ -1,0 +1,10 @@
+# Socle « OS immuable » : lu par /init avant le lancement d'udev (conf/conf.d de l'initramfs). shellcheck shell=sh
+# Support d'installation (socle.media=cd) : ni LVM ni RAID activés d'office ; un disque ne doit être tenu par rien pendant
+# une installation. Une machine installée n'est pas concernée.
+case " $(cat /proc/cmdline) " in
+*" socle.media=cd "*)
+	mkdir -p /etc/lvm /etc/mdadm
+	printf 'global {\n\tevent_activation = 0\n}\nactivation {\n\tauto_activation_volume_list = []\n}\n' > /etc/lvm/lvmlocal.conf
+	echo "AUTO -all" > /etc/mdadm/mdadm.conf
+	;;
+esac

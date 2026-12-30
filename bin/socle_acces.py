@@ -1,0 +1,586 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Accès système : mot de passe root de la machine, shell à la console et SSH pour une durée ; réinitialisation de l'appliance.
+
+Un seul compte (root), un mot de passe, une durée, un journal. Modèle : ESXi (compte root, menu de la console protégé par son mot de passe,
+ESXi Shell et SSH fermés par défaut et ouverts pour une durée).
+- Le mot de passe root ouvre le menu de la console en permanence. Le shell et SSH, seulement quand l'accès système est ouvert.
+- Seule l'empreinte (yescrypt, crypt(5)) est gardée, sur la partition de configuration, avec les clés SSH autorisées et l'ouverture « jusqu'à
+  désactivation » : état scellé de root, hors de portée du service de l'appli, conservé d'une version à l'autre, jamais exporté.
+- Fermé : /etc/shadow n'a pas d'empreinte pour root, sshd ne tourne pas, le port 22 n'est pas ouvert.
+- Fin de la durée : plus de nouvelle connexion, les sessions ouvertes vont à leur terme. Fermeture demandée : sessions fermées aussi.
+- Ce qui est changé à la main sous / est en RAM et disparaît au redémarrage ; dit à chaque connexion.
+
+S = module socle (socle.py), posé par socle._acces().
+"""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import glob
+import hmac
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+S = None
+SCEAU = 'acces-systeme'
+MDP_MIN, MDP_MAX = 12, 256               # règle commune des appliances (ksocle)
+DUREES = {'1h': 3600, '8h': 8 * 3600, 'permanent': 0}
+CLES_MAX, RESEAUX_MAX = 32, 16
+CLE_RE = re.compile(r'(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|ssh-rsa) ([A-Za-z0-9+/]{60,4000}={0,3})(?: ([^\x00-\x1f\x7f]{0,120}))?')
+UNITE = 'socle-ssh.service'
+MARQUE = 'socle-ssh'                     # commentaire des règles de pare-feu
+REINIT = ('reglages', 'donnees')
+
+
+def _ram() -> str:
+    return f'{S.RUN}/acces.json'
+
+
+# ---------------------------------------------------------------------------------------------- état gardé
+def _garde() -> dict:
+    """{'empreinte', 'cles', 'permanent': {'ssh', 'reseaux', 'par', 'depuis'} ou None, 'depannage': date ou None}"""
+    try:
+        d = json.loads(S.sceau_lire(SCEAU) or b'{}')
+    except ValueError:
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    p = d.get('permanent') if isinstance(d.get('permanent'), dict) else None
+    e = d.get('empreinte')
+    return {'empreinte': e if isinstance(e, str) and re.fullmatch(r'\$[A-Za-z0-9./$=,]{20,200}', e) else None,
+            'cles': [c for c in d.get('cles') or [] if isinstance(c, str) and CLE_RE.fullmatch(c)][:CLES_MAX],
+            'permanent': p, 'depannage': d.get('depannage') if isinstance(d.get('depannage'), int) else None}
+
+
+def _garder(d: dict):
+    if not S.sceller(SCEAU, json.dumps(d, ensure_ascii=False, sort_keys=True).encode()):
+        raise S.SocleErreur('partition de configuration absente : accès système non enregistré')
+
+
+def _courant() -> dict:
+    """Ouverture en cours (RAM) ; une durée écoulée compte comme fermée, même si sa minuterie a été perdue."""
+    try:
+        d = json.loads(S.lire(_ram(), '{}') or '{}')
+    except ValueError:
+        d = {}
+    ouvert = bool(d.get('ouvert')) and (not d.get('fin') or d['fin'] > time.time())
+    return dict(d, ouvert=ouvert, vu=bool(d.get('vu')))
+
+
+def ouvert_depuis_demarrage() -> bool:
+    """Un shell a pu changer ce qui tourne : seul un redémarrage complet l'efface."""
+    return _courant()['vu']
+
+
+def etat() -> dict:
+    g, c = _garde(), _courant()
+    return {'mot_de_passe': bool(g['empreinte']), 'ouvert': c['ouvert'], 'ssh': bool(c['ouvert'] and c.get('ssh')),
+            'permanent': bool(c['ouvert'] and not c.get('fin')), 'fin': c.get('fin') if c['ouvert'] else None,
+            'depuis': c.get('depuis') if c['ouvert'] else None, 'par': c.get('par') if c['ouvert'] else None,
+            'reseaux': c.get('reseaux') or [] if c['ouvert'] else [], 'cles': [_decrire(x) for x in g['cles']],
+            'root_par_depannage': g['depannage'], 'durees': list(DUREES)}
+
+
+# ---------------------------------------------------------------------------------------------- mot de passe root
+def _libcrypt():
+    c = ctypes.CDLL('libcrypt.so.1', use_errno=True)
+    c.crypt.restype = c.crypt_gensalt.restype = ctypes.c_char_p
+    c.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    c.crypt_gensalt.argtypes = [ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p, ctypes.c_int]
+    return c
+
+
+def empreinte(secret: str) -> str:
+    c = _libcrypt()
+    sel = c.crypt_gensalt(b'$y$', 0, None, 0)
+    h = c.crypt(secret.encode(), sel) if sel else None
+    if not h or not h.startswith(b'$y$'):
+        raise S.SocleErreur('empreinte du mot de passe impossible (libcrypt)')
+    return h.decode()
+
+
+def _bon(secret: str, attendu: str | None) -> bool:
+    """Même temps de calcul quand aucun mot de passe n'est défini."""
+    ref = attendu or '$y$j9T$aaaaaaaaaaaaaaaaaaaaaa$' + 'a' * 43
+    h = _libcrypt().crypt(secret.encode(), ref.encode()) or b''
+    return bool(attendu) and hmac.compare_digest(h, ref.encode())
+
+
+def controler_secret(secret) -> str:
+    if not isinstance(secret, str) or not MDP_MIN <= len(secret) <= MDP_MAX or any(ord(c) < 32 or ord(c) == 127 for c in secret):
+        raise S.SocleErreur(f'mot de passe root : {MDP_MIN} à {MDP_MAX} caractères, sur une ligne')
+    return secret
+
+
+def root_verifier(secret: str) -> bool:
+    """Connexion « root » de la console ; les limites d'échecs sont celles de console_connexion."""
+    return isinstance(secret, str) and len(secret) <= MDP_MAX and _bon(secret, _garde()['empreinte'])
+
+
+def root_mot_de_passe(secret: str, auteur: str = '?', confirmation=None) -> dict:
+    """Défini ou changé par l'administrateur (interface, menu) ou à la mise en service. L'ancien n'est pas demandé : l'oubli se règle ainsi."""
+    S.confirmer(confirmation, 'mot de passe root')
+    controler_secret(secret)
+    g = _garde()
+    _garder(dict(g, empreinte=empreinte(secret), depannage=None))
+    if _courant()['ouvert']:
+        _ombre(_garde()['empreinte'])
+    S.console_audit(auteur, 'mot de passe root changé' if g['empreinte'] else 'mot de passe root défini')
+    return etat()
+
+
+def _ombre(h: str | None):
+    """Empreinte de root dans /etc/shadow (en RAM) : présente seulement quand l'accès est ouvert."""
+    # par l'entrée standard : une ligne de commande est lisible par le compte de l'appli
+    p = subprocess.run(['chpasswd', '-e'], input=f'root:{h or "!*"}\n', capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        raise S.SocleErreur(f'compte root non modifié : {p.stderr.strip()[:200]}')
+
+
+# ---------------------------------------------------------------------------------------------- clés SSH
+def _decrire(cle: str) -> dict:
+    import base64
+    import hashlib
+    t, b, c = CLE_RE.fullmatch(cle).groups()
+    try:
+        e = base64.b64encode(hashlib.sha256(base64.b64decode(b + '=' * (-len(b) % 4))).digest()).decode().rstrip('=')
+    except ValueError:
+        e = '?'
+    return {'type': t, 'empreinte': f'SHA256:{e}', 'commentaire': c or ''}
+
+
+def cles_definir(cles: list[str], auteur: str = '?', confirmation=None) -> dict:
+    """Liste complète des clés publiques autorisées pour root. Aucune option (« command= », « from= ») n'est acceptée."""
+    S.confirmer(confirmation, 'clés SSH')
+    propres = [' '.join(str(c).split()) for c in cles if str(c).strip()]
+    if len(propres) > CLES_MAX:
+        raise S.SocleErreur(f'clés SSH : {CLES_MAX} au plus')
+    for c in propres:
+        if not CLE_RE.fullmatch(c):
+            raise S.SocleErreur('clé SSH refusée : une clé publique par ligne (ed25519, ecdsa ou rsa), sans option')
+        with tempfile.NamedTemporaryFile('w', dir=S.RUN, suffix='.pub') as f:
+            f.write(c + '\n')
+            f.flush()
+            p = subprocess.run(['ssh-keygen', '-l', '-f', f.name], capture_output=True, text=True, timeout=10)
+        if p.returncode or (c.startswith('ssh-rsa') and int((p.stdout.split() or ['0'])[0]) < 3072):
+            raise S.SocleErreur('clé SSH refusée : illisible, ou RSA de moins de 3072 bits')
+    propres = list(dict.fromkeys(propres))
+    _garder(dict(_garde(), cles=propres))
+    if _courant().get('ssh'):
+        _ecrire_ssh(_courant().get('reseaux') or [])
+    S.console_audit(auteur, 'clés SSH de root changées', {'cles': [_decrire(c)['empreinte'] for c in propres]})
+    return etat()
+
+
+# ---------------------------------------------------------------------------------------------- SSH
+def _reseaux(l) -> list[str]:
+    out = []
+    for x in l or []:
+        try:
+            out.append(str(ipaddress.ip_network(str(x).strip(), strict=False)))
+        except ValueError:
+            raise S.SocleErreur(f'réseau autorisé invalide : {str(x)[:60]}') from None
+    if len(out) > RESEAUX_MAX:
+        raise S.SocleErreur(f'réseaux autorisés : {RESEAUX_MAX} au plus')
+    return list(dict.fromkeys(out))
+
+
+def _cle_hote() -> str:
+    """Clé d'hôte propre à la machine : créée au premier usage, gardée sur le disque de données. L'image n'en contient aucune."""
+    d = S._etat('ssh')
+    p = f'{d}/ssh_host_ed25519_key'
+    if S._lire_ordinaire(p) is None:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        for x in (p, p + '.pub'):
+            if os.path.lexists(x):
+                os.unlink(x)
+        S.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', p])
+    os.chmod(p, 0o600)
+    return p
+
+
+def _ecrire_ssh(reseaux: list[str]):
+    d = f'{S.RUN}/ssh'
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    g = _garde()
+    S.ecrire_atomique(f'{d}/authorized_keys', ''.join(c + '\n' for c in g['cles']), 0o600)
+    qui = ' '.join(f'root@{r}' for r in reseaux) or 'root'
+    S.ecrire_atomique(f'{d}/sshd_config', f"""# écrit par le socle à chaque ouverture de l'accès SSH
+Port 22
+HostKey {_cle_hote()}
+PidFile none
+AllowUsers {qui}
+PermitRootLogin yes
+AuthorizedKeysFile {d}/authorized_keys
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UsePAM yes
+MaxAuthTries 3
+MaxSessions 4
+LoginGraceTime 30
+MaxStartups 5:50:10
+PerSourcePenalties authfail:30s noauth:10s max:10m
+ClientAliveInterval 60
+ClientAliveCountMax 3
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+PermitTunnel no
+X11Forwarding no
+PermitUserEnvironment no
+PermitUserRC no
+PrintMotd no
+SyslogFacility AUTHPRIV
+LogLevel VERBOSE
+Subsystem sftp internal-sftp -l INFO -f AUTHPRIV
+""", 0o600)
+    S.run(['/usr/sbin/sshd', '-t', '-f', f'{d}/sshd_config'])
+
+
+def pare_feu(ouvrir: bool, reseaux: list[str] | None = None) -> int:
+    """Port 22 dans chaque chaîne d'entrée filtrante déjà en place : dans nftables un refus d'une autre table l'emporterait sur une table à
+    nous. Rappelé quand l'appli recharge ses règles (« socle ssh-parefeu »). Rend le nombre de chaînes ouvertes."""
+    try:
+        j = json.loads(S.run(['nft', '-j', '-a', 'list', 'ruleset'], check=False).stdout or '{}').get('nftables', [])
+    except (ValueError, OSError):
+        return 0
+    for r in (x['rule'] for x in j if 'rule' in x):
+        if r.get('comment') == MARQUE:
+            S.run(['nft', 'delete', 'rule', r['family'], r['table'], r['chain'], 'handle', str(r['handle'])], check=False)
+    if not ouvrir:
+        return 0
+    v4 = [r for r in reseaux or [] if ':' not in r]
+    v6 = [r for r in reseaux or [] if ':' in r]
+    n = 0
+    for c in (x['chain'] for x in j if 'chain' in x):
+        if c.get('type') != 'filter' or c.get('hook') != 'input' or c['family'] not in ('inet', 'ip', 'ip6'):
+            continue
+        regles = [[]] if not reseaux else [[f, 'saddr', '{ ' + ', '.join(l) + ' }'] for f, l in (('ip', v4), ('ip6', v6)) if l]
+        for r in regles:
+            if r and c['family'] not in ('inet', r[0]):
+                continue
+            S.run(['nft', 'insert', 'rule', c['family'], c['table'], c['name'], *r, 'tcp', 'dport', '22', 'ct', 'state', 'new', 'counter',
+                   'accept', 'comment', f'"{MARQUE}"'])
+            n += 1
+    return n
+
+
+def ssh_parefeu() -> int:
+    c = _courant()
+    return pare_feu(bool(c['ouvert'] and c.get('ssh')), c.get('reseaux') or [])
+
+
+# ---------------------------------------------------------------------------------------------- ouvrir, fermer
+def _appliquer(o: dict):
+    """Ouvre pour de bon ; en cas d'échec tout est refermé."""
+    try:
+        _ombre(_garde()['empreinte'])
+        S.run(['systemctl', 'start', 'auditd.service'], check=False)         # commandes de root journalisées (pam_tty_audit → auditd → syslog)
+        S.ecrire_atomique(_ram(), json.dumps(dict(o, ouvert=True, vu=True), ensure_ascii=False), 0o600)
+        if o['ssh']:
+            _ecrire_ssh(o['reseaux'])
+            pare_feu(True, o['reseaux'])
+            S.run(['systemctl', 'restart', UNITE])
+        else:
+            _fermer_ssh()
+        S.run(['systemctl', 'stop', 'socle-acces-fin.timer'], check=False)
+        if o['fin']:
+            S.run(['systemd-run', f'--on-active={max(1, int(o["fin"] - time.time()))}', '--unit=socle-acces-fin', '--collect',
+                   sys.executable, f'{S.LIB}/socle.py', 'acces-fermer', '--expire'])
+    except Exception as x:
+        _refermer()
+        raise S.SocleErreur(f'accès système non ouvert : {S._court(str(x))}') from None
+
+
+def ouvrir(duree: str, ssh: bool, reseaux=(), auteur: str = '?', confirmation=None) -> dict:
+    """Shell à la console, et SSH si demandé. « permanent » : jusqu'à désactivation, redémarrages compris."""
+    if duree not in DUREES:
+        raise S.SocleErreur('durée : 1h, 8h ou permanent')
+    S.confirmer(confirmation, 'accès système')
+    g, r = _garde(), _reseaux(reseaux)
+    if not g['empreinte']:
+        raise S.SocleErreur('définir d\'abord le mot de passe root')
+    auteur = re.sub(r'[^\w@.() -]', '_', str(auteur))[:64] or '?'
+    t = int(time.time())
+    o = {'ssh': bool(ssh), 'reseaux': r, 'par': auteur, 'depuis': t, 'fin': t + DUREES[duree] if DUREES[duree] else None}
+    permanent = None if o['fin'] else {'ssh': o['ssh'], 'reseaux': r, 'par': auteur, 'depuis': t}
+    _appliquer(o)
+    try:
+        if g['permanent'] != permanent:
+            _garder(dict(g, permanent=permanent))
+    except S.SocleErreur:
+        _refermer()
+        raise
+    quoi = 'console et SSH' if ssh else 'console'
+    S.console_audit(auteur, f'accès système ouvert ({quoi}, {duree})', {'reseaux': r} if r else None)
+    S.alerte('socle-acces', 'warning', f'accès système ouvert par {auteur} : {quoi}, ' +
+             (f'jusqu\'à {time.strftime("%H:%M", time.localtime(o["fin"]))}' if o['fin'] else 'jusqu\'à désactivation'), delai=10)
+    return etat()
+
+
+def _fermer_ssh():
+    S.run(['systemctl', 'stop', UNITE], check=False)
+    with contextlib.suppress(Exception):
+        pare_feu(False)
+    shutil.rmtree(f'{S.RUN}/ssh', ignore_errors=True)
+
+
+def _refermer():
+    with contextlib.suppress(Exception):
+        _ombre(None)
+    _fermer_ssh()
+    d = _courant()
+    S.ecrire_atomique(_ram(), json.dumps({'ouvert': False, 'vu': d['vu']}), 0o600)
+
+
+def fermer(auteur: str = '?', expire: bool = False) -> dict:
+    """expire : fin de la durée, les sessions en cours vont à leur terme. Sinon elles sont fermées."""
+    c, g = _courant(), _garde()
+    if expire and c.get('ouvert') and not c.get('fin'):
+        return etat()                                     # rouvert « jusqu'à désactivation » entre-temps
+    _refermer()
+    S.run(['systemctl', 'stop', 'socle-acces-fin.timer'], check=False)
+    if g['permanent']:
+        _garder(dict(g, permanent=None))
+    if not expire:
+        S.run(['loginctl', 'terminate-user', 'root'], check=False)
+    S.console_audit('durée écoulée' if expire else auteur, 'accès système fermé')
+    S.alerte('socle-acces', 'ok', 'accès système fermé' + (' (durée écoulée)' if expire else f' par {auteur}'), delai=10)
+    return etat()
+
+
+def echeance() -> bool:
+    """Filet : durée écoulée sans que la minuterie ait fermé."""
+    try:
+        d = json.loads(S.lire(_ram(), '{}') or '{}')
+    except ValueError:
+        return False
+    if not (d.get('ouvert') and d.get('fin') and d['fin'] <= time.time()):
+        return False
+    try:
+        fermer(expire=True)
+    except Exception as x:
+        S.journal(f'accès système non refermé : {S._court(str(x))}', 'err')
+    return True
+
+
+def exiger_ouvert(action: str):
+    """Gestes de dernier recours : forcer une bascule, lier un autre disque de données."""
+    if not _courant()['ouvert']:
+        raise S.SocleErreur(f'{action} : ouvrir d\'abord l\'accès système')
+
+
+def demarrage() -> dict:
+    """Au démarrage : accès « jusqu'à désactivation » repris ; tout autre accès est fermé par le redémarrage lui-même."""
+    p = _garde()['permanent']
+    if p and S.etat_initramfs().get('secours') != '1':
+        _appliquer({'ssh': bool(p.get('ssh')), 'reseaux': _reseaux(p.get('reseaux')), 'par': str(p.get('par'))[:64], 'depuis': p.get('depuis'), 'fin': None})
+        S.console_audit('démarrage', 'accès système repris (jusqu\'à désactivation)')
+    return etat()
+
+
+def alertes():
+    """Une fois l'appli prête à les montrer."""
+    g = _garde()
+    if g['depannage']:
+        S.alerte('socle-root-depannage', 'danger', 'mot de passe root redéfini depuis le support d\'installation le ' +
+                 time.strftime('%Y-%m-%d %H:%M', time.localtime(g['depannage'])) + ' : si ce n\'est pas vous, changez-le', delai=10)
+        S.console_audit('dépannage', 'mot de passe root redéfini depuis le support d\'installation')
+        _garder(dict(g, depannage=None))
+    if _courant()['ouvert'] and not _courant().get('fin'):
+        S.alerte('socle-acces', 'warning', 'accès système ouvert jusqu\'à désactivation' + (' (console et SSH)' if _courant().get('ssh') else ' (console)'), delai=10)
+    try:
+        r = json.loads(S._lire_ordinaire(S._etat('reinit-resultat.json')) or b'null')
+    except ValueError:
+        r = None
+    if isinstance(r, dict) and not r.get('dit'):
+        if r.get('ok'):
+            S.alerte('socle-reinit', 'warning', f'appliance réinitialisée ({"réglages et données" if r.get("choix") == "donnees" else "réglages, données gardées"}) '
+                     f'par {str(r.get("par"))[:64]}', delai=10)
+        else:
+            S.alerte('socle-reinit', 'danger', f'réinitialisation incomplète : {str(r.get("detail"))[:300]}', delai=10)
+        S.ecrire_atomique(S._etat('reinit-resultat.json'), json.dumps(dict(r, dit=True), ensure_ascii=False), 0o600)
+
+
+# ---------------------------------------------------------------------------------------------- dépannage (support d'installation)
+def _poser(part: str, secret: str, depannage: int | None) -> dict:
+    """Écrit l'état d'accès sur la partition de configuration d'une machine arrêtée ; rend l'état remplacé."""
+    with tempfile.TemporaryDirectory(dir=S.RUN) as m:
+        S.run(['mount', '-o', 'rw,nosuid,nodev,noexec', part, m])
+        try:
+            d, f = f'{m}/sceaux', f'{m}/sceaux/{SCEAU}'
+            if os.path.islink(d):
+                raise S.SocleErreur('partition de configuration refusée : lien symbolique')
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            try:
+                g = json.loads(S._lire_ordinaire(f) or b'{}')
+            except ValueError:
+                g = {}
+            # ni clé SSH ni ouverture d'avant : elles peuvent être celles de la personne qu'on écarte
+            S.ecrire_atomique(f, json.dumps({'empreinte': empreinte(secret), 'cles': [], 'permanent': None, 'depannage': depannage},
+                                            sort_keys=True), 0o600)
+        finally:
+            S.run(['umount', m])
+    return g if isinstance(g, dict) else {}
+
+
+def root_installation(part: str, secret: str) -> None:
+    """Installateur : mot de passe root choisi au clavier, écrit (empreinte seule) sur la partition de configuration neuve."""
+    _poser(part, controler_secret(secret), None)
+
+
+def root_depannage(secret: str) -> dict:
+    """Présence physique : mot de passe root de la machine redéfini sans connaître l'ancien. Écrit sur la partition de configuration de la
+    machine, signalé et journalisé à son prochain démarrage."""
+    if S.etat_initramfs().get('secours') != '1':
+        raise S.SocleErreur('possible seulement depuis le support d\'installation (« Dépanner une machine installée »)')
+    controler_secret(secret)
+    label = S.app_conf()['SOCLE_LABEL']
+    p = subprocess.run(['blkid', '-c', '/dev/null', '-t', f'LABEL={label}-CONF', '-o', 'device'], capture_output=True, text=True)
+    parts = p.stdout.split()
+    if len(parts) != 1:
+        raise S.SocleErreur(f'{len(parts)} partitions {label}-CONF trouvées : ne laisser branché que le disque de la machine à dépanner')
+    g = _poser(parts[0], secret, int(time.time()))
+    S.journal(f'dépannage : mot de passe root redéfini sur {parts[0]}, clés SSH retirées', 'notice')
+    return {'partition': parts[0], 'cles_retirees': len(g.get('cles') or [])}
+
+
+def secours_ouvrir() -> dict:
+    """Système du support d'installation : root avec un mot de passe temporaire montré à l'écran, jusqu'au redémarrage."""
+    import secrets
+    mdp = secrets.token_urlsafe(12)
+    _ombre(empreinte(mdp))
+    S.run(['systemctl', 'start', 'auditd.service'], check=False)
+    S.ecrire_atomique(_ram(), json.dumps({'ouvert': True, 'vu': True, 'ssh': False, 'par': 'dépannage', 'depuis': int(time.time()), 'fin': None}), 0o600)
+    S.journal('dépannage : accès système ouvert à la console (présence physique)', 'notice')
+    return {'compte': 'root', 'mot_de_passe': mdp}
+
+
+# ---------------------------------------------------------------------------------------------- réinitialiser l'appliance
+def _marque_reinit() -> str:
+    return f'{S.CONF}/reinit.json'
+
+
+def _crochet(*a, delai: float = 600) -> tuple[int, str]:
+    import shlex
+    cmd = S.app_conf().get('SOCLE_REINITIALISER')
+    if not cmd:
+        return 127, 'crochet SOCLE_REINITIALISER non déclaré'
+    try:
+        p = subprocess.run(shlex.split(cmd) + list(a), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=delai)
+        return p.returncode, S._court(p.stderr or p.stdout)
+    except (OSError, subprocess.TimeoutExpired) as x:
+        return 124, type(x).__name__
+
+
+def reinitialiser(choix: str, auteur: str = '?', confirmation=None) -> dict:
+    """reglages : retour aux réglages d'usine, données de l'appli gardées. donnees : réglages et données de l'appli effacés.
+    La configuration est d'abord sauvegardée ; l'effacement se fait au démarrage suivant, avant tout service de l'appli."""
+    if choix not in REINIT:
+        raise S.SocleErreur('réinitialisation : reglages ou donnees')
+    S.confirmer(confirmation, 'réinitialisation')
+    rc, err = _crochet('pret', choix, delai=60)
+    if rc:
+        raise S.SocleErreur(f'réinitialisation refusée : {err or rc}')
+    s = S.config_sauver('reinitialisation')
+    if s.get('resultat') == 'échec':
+        raise S.SocleErreur(f'réinitialisation refusée : configuration non sauvegardée ({s.get("detail")})')
+    auteur = re.sub(r'[^\w@.() -]', '_', str(auteur))[:64] or '?'
+    with S._verrou_config():
+        S._remonter('rw')
+        try:
+            S.ecrire_atomique(_marque_reinit(), json.dumps({'choix': choix, 'par': auteur, 'ts': int(time.time())}), 0o600)
+            S._sync_dossier(S.CONF)
+        finally:
+            S._relire_seule()
+    S.console_audit(auteur, f'réinitialisation demandée ({choix})', {'sauvegarde': s.get('resultat')})
+    try:
+        S.console_arret('reboot', auteur)
+    except S.SocleErreur:
+        with S._verrou_config():
+            S._remonter('rw')
+            try:
+                os.unlink(_marque_reinit())
+            finally:
+                S._relire_seule()
+        raise
+    return {'choix': choix, 'sauvegarde': s, 'redemarrage': True}
+
+
+def _montages() -> set[str]:
+    """Points de montage, montages liés compris (os.path.ismount ne voit pas ceux du même système de fichiers)."""
+    with open('/proc/self/mountinfo') as f:
+        return {re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), l.split()[4]) for l in f}
+
+
+def vider(d: str) -> None:
+    """Contenu d'un dossier, sans suivre un lien ni entrer dans un autre système de fichiers : un volume monté dessous n'est jamais touché."""
+    if os.path.islink(d) or not os.path.isdir(d):
+        return
+    ici, montes = os.lstat(d).st_dev, _montages()
+    for e in os.scandir(d):
+        st = e.stat(follow_symlinks=False)
+        if e.is_dir(follow_symlinks=False):
+            if st.st_dev != ici or os.path.realpath(e.path) in montes:
+                continue
+            vider(e.path)
+            with contextlib.suppress(OSError):
+                os.rmdir(e.path)
+        else:
+            os.unlink(e.path)
+
+
+def reinit_appliquer() -> dict:
+    """socle-reinit.service, avant le choix de la configuration et l'appli. Rejouable : la marque ne part qu'à la fin."""
+    try:
+        j = json.loads(S._lire_ordinaire(_marque_reinit()) or b'null')
+    except ValueError:
+        j = None
+    if not isinstance(j, dict) or j.get('choix') not in REINIT:
+        return {'resultat': 'rien à faire'}
+    choix, erreurs = j['choix'], []
+    if not os.path.ismount(S.DONNEES):
+        raise S.SocleErreur('réinitialisation : disque de données absent, rien n\'est effacé')
+    # données de l'appli d'abord, clés et réglages ensuite : coupure au milieu = recommencé au démarrage suivant
+    if choix == 'donnees':
+        for d in S.app_conf().get('SOCLE_PERSISTE', '').split():
+            if re.fullmatch(r'/[\w./-]+', d) and '..' not in d:
+                vider(d)
+    rc, err = _crochet('appliquer', choix)
+    if rc:
+        erreurs.append(err or f'code {rc}')
+    for f in glob.glob(f'{S.ETAT_SOCLE}/*'):
+        n = os.path.basename(f)
+        garde = ('liaison.jeton',) if choix == 'donnees' else ('liaison.jeton', 'config.cle', 'integrite-historique.json', 'voies-historique.json',
+                                                               'console-audit.jsonl', 'ssh')
+        if n not in garde:
+            shutil.rmtree(f, ignore_errors=True) if os.path.isdir(f) and not os.path.islink(f) else os.unlink(f)
+    if choix == 'donnees':
+        vider(f'{S.DONNEES}/fichiers')
+    with S._verrou_config():
+        S._remonter('rw')
+        try:
+            shutil.rmtree(f'{S.CONF}/avant-reinit', ignore_errors=True)
+            if choix == 'reglages' and os.path.isdir(f'{S.CONF}/gen'):
+                os.rename(f'{S.CONF}/gen', f'{S.CONF}/avant-reinit')       # versions signées gardées pour une reprise à la main
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(f'{S.CONF}/courant')
+            for d in ('gen', 'sceaux'):
+                shutil.rmtree(f'{S.CONF}/{d}', ignore_errors=True)
+            if not erreurs:
+                os.unlink(_marque_reinit())
+            S._sync_dossier(S.CONF)
+        finally:
+            S._relire_seule()
+    S.ecrire_atomique(S._etat('reinit-resultat.json'), json.dumps(
+        {'ok': not erreurs, 'choix': choix, 'par': j.get('par'), 'ts': int(time.time()), 'detail': ' ; '.join(erreurs)}, ensure_ascii=False), 0o600)
+    S.journal(f'appliance réinitialisée ({choix}), demandée par {j.get("par")}' + (f' : incomplète, {erreurs[0]}' if erreurs else ''),
+              'err' if erreurs else 'notice')
+    return {'resultat': 'incomplet' if erreurs else 'fait', 'choix': choix}

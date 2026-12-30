@@ -1,0 +1,17 @@
+# Socle immuable : image système (squashfs) de la nouvelle version écrite dans l'emplacement libre.
+[Transfer]
+ProtectVersion=%A
+Verify=@VERIFY@
+
+[Source]
+Type=@SOURCE_TYPE@
+Path=@SOURCE@
+MatchPattern=@APP@_@v_@u.root.raw
+
+[Target]
+Type=partition
+Path=@DISQUE@
+MatchPattern=@APP@_@v
+MatchPartitionType=root
+PartitionFlags=0
+ReadOnly=1

@@ -1,0 +1,669 @@
+#!/usr/bin/python3
+"""Socle « OS immuable » — installateur en console (ISO d'installation, entrée « socle.installateur=1 »).
+
+Le système d'installation est l'appliance elle-même (une ou deux images), démarrée depuis le CD (dm-verity, racine en RAM). Questions :
+langue, disque système, disque de données (disque séparé ou partition du disque système), confirmation par le nom du
+disque ; puis écriture par socle-disque (mêmes partitions que l'OVA et la clé USB). L'appli peut ajouter ses questions
+(SOCLE_INSTALLATION_QUESTIONS de app.conf : commande lancée avec la langue et le point de montage des données, qui
+dépose par exemple son fichier de configuration de premier démarrage). Aucune question :
+- « socle.auto=1 » sur la ligne de commande : plus petit disque VIDE assez grand = système, disque vide suivant = données
+  (sinon partition du disque système) ;
+- ou SOCLE_INSTALLATION_AUTO de app.conf (commande lancée avec le point de montage du CD) qui répond un objet JSON
+  {"langue": "fr", "systeme": "/dev/disk/by-id/…" | numéro de série, "donnees": idem | "partition" | null,
+  "effacer": false, "garder": false} — par exemple lu dans un emplacement de configuration de l'ISO rempli par un outil de
+  déploiement (installation par la BMC d'un serveur). Un nom /dev/sdX n'est pas accepté : il change d'un démarrage à l'autre.
+
+Ce qui peut être effacé :
+- un disque vide : oui. Un disque rempli, ou au moindre doute : jamais d'office. En console, il faut le choisir et taper
+  son nom ; sans question, il faut le désigner ET répondre « effacer ».
+- un disque de la même appli : ses données sont gardées par défaut (disque système : images réécrites, configuration et
+  données laissées telles quelles ; disque de données : relié à la nouvelle installation). Sans question : « garder ».
+- le support d'installation n'est jamais proposé.
+
+Rien ne tient un disque pendant l'installation : sur ce support, ni LVM, ni RAID, ni multipath, ni swap ne sont activés d'office
+(initramfs/conf, socle_sans_activation, ligne de commande de l'UKI). Filet : ce qui tiendrait encore un disque choisi est arrêté APRÈS
+l'accord, sur ce disque seulement ; s'il reste tenu, refus avant la première écriture, sur l'un comme sur l'autre disque. Un groupe
+LVM, RAID, ZFS ou btrfs réparti sur plusieurs disques est annoncé.
+"""
+from __future__ import annotations
+
+import builtins
+import getpass
+import hashlib
+import json
+import os
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, '/usr/lib/socle-immuable')
+import importlib.util  # noqa: E402
+
+_s = importlib.util.spec_from_file_location('socle', '/usr/lib/socle-immuable/socle.py')
+socle = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(socle)
+
+MEDIA = '/run/socle/media/socle'
+T = {
+    'fr': {
+        'titre': 'Installation de {app} {v} (système immuable)',
+        'disques': 'Disques détectés :', 'aucun': 'Aucun disque utilisable (8 Gio minimum).',
+        'sys': 'Disque système (numéro){d} : ', 'donnees': 'Disque de données de l\'appli : numéro d\'un autre disque, ou 0 = partition du disque système{d} : ',
+        'conf': 'TOUT le contenu de {l} sera effacé. Taper le nom du disque système ({n}) pour confirmer : ',
+        'confd': '{n} contient déjà : {c}. Tout sera effacé. Taper le nom de ce disque ({n}) pour confirmer : ',
+        'contient': 'CONTIENT : {c}', 'vide': 'vide', 'inconnu': 'données non reconnues', 'illisible': 'disque illisible',
+        'pasvide': 'aucun disque vide assez grand : désigner le disque système (« systeme »). Rien n\'a été écrit',
+        'serie': 'n° de série {s}', 'gardable': '{app} déjà installé ici',
+        'garder_sys': '{app} est déjà installé sur {n}. Réécrire le système en GARDANT la configuration et les données ? [O/n] : ',
+        'garder_don': '{n} porte les données d\'une installation de {app}. Les GARDER ? [O/n] : ',
+        'conf_garder': 'Le système de {n} sera réécrit ; configuration et données gardées. Taper le nom du disque ({n}) pour confirmer : ',
+        'ancien': '{n} : ancienne disposition de {app}, les données de ce disque ne peuvent pas rester en place. Les sauvegarder avant de l\'effacer.',
+        'recent': '{n} : version plus récente déjà installée ({v2}). Prendre un support de cette version ou d\'une version suivante pour garder les données.',
+        'rempli': 'le disque {n} contient {c} : rien n\'a été écrit. L\'autoriser par « effacer », ou garder les données d\'une installation de {app} par « garder »',
+        'introuvable': 'disque {n} introuvable, ambigu ou nommé /dev/sdX : le désigner par /dev/disk/by-id/… ou par son numéro de série. Rien n\'a été écrit',
+        'garde_fini': 'Données gardées.',
+        'annule': 'Annulé : rien n\'a été écrit.', 'ecrit': 'Écriture du système sur {d}...', 'fini': 'Installation terminée. Retirer le CD ; redémarrage dans 10 s.',
+        'petit': 'Le disque système doit faire au moins {m} Gio (partition de données comprise : {m2} Gio).', 'echec': 'ÉCHEC : {e}',
+        'deja': '{app} est déjà installé depuis ce support (sans question) sur {d}. Retirer le CD ou démarrer sur le disque ; arrêt de la machine dans 30 s.',
+        'reparti': 'ATTENTION : {g} est réparti sur plusieurs disques ({a}). Effacer {n} rend tout le groupe inutilisable.',
+        'autre_absent': 'autre disque absent',
+        'tenu': '{n} est encore utilisé ({q}) : rien n\'a été écrit. Redémarrer sur ce support et recommencer',
+        'root': 'Mot de passe root : il ouvre le menu de cette console. 12 à 256 caractères ; Entrée seule = le définir au premier démarrage.',
+        'root1': 'Mot de passe root (rien ne s\'affiche) : ', 'root2': 'Le même, une seconde fois : ',
+        'root_diff': 'Les deux saisies sont différentes.', 'root_regle': 'Refusé : 12 à 256 caractères.',
+        'choix': 'Choix invalide.', 'aide': 'Données de l\'appli : état et réglages (pas les volumes de stockage, créés ensuite sur les autres disques).',
+    },
+    'en': {
+        'titre': 'Installing {app} {v} (immutable system)',
+        'disques': 'Disks found:', 'aucun': 'No usable disk (8 GiB minimum).',
+        'sys': 'System disk (number){d}: ', 'donnees': 'Application data disk: number of another disk, or 0 = partition of the system disk{d}: ',
+        'conf': 'ALL data on {l} will be erased. Type the system disk name ({n}) to confirm: ',
+        'confd': '{n} already contains: {c}. Everything will be erased. Type the name of this disk ({n}) to confirm: ',
+        'contient': 'CONTAINS: {c}', 'vide': 'empty', 'inconnu': 'unrecognized data', 'illisible': 'unreadable disk',
+        'pasvide': 'no empty disk is large enough: name the system disk ("systeme"). Nothing was written',
+        'serie': 'serial {s}', 'gardable': '{app} already installed here',
+        'garder_sys': '{app} is already installed on {n}. Rewrite the system and KEEP the configuration and the data? [Y/n]: ',
+        'garder_don': '{n} holds the data of an installation of {app}. KEEP them? [Y/n]: ',
+        'conf_garder': 'The system on {n} will be rewritten; configuration and data kept. Type the disk name ({n}) to confirm: ',
+        'ancien': '{n}: older layout of {app}, the data on this disk cannot stay in place. Back them up before erasing it.',
+        'recent': '{n}: a newer version is already installed ({v2}). Use media of that version or a later one to keep the data.',
+        'rempli': 'disk {n} contains {c}: nothing was written. Allow it with "effacer", or keep the data of an installation of {app} with "garder"',
+        'introuvable': 'disk {n} not found, ambiguous or named /dev/sdX: name it by /dev/disk/by-id/… or by its serial number. Nothing was written',
+        'garde_fini': 'Data kept.',
+        'annule': 'Cancelled: nothing was written.', 'ecrit': 'Writing the system to {d}...', 'fini': 'Installation complete. Remove the CD; rebooting in 10 s.',
+        'petit': 'The system disk must be at least {m} GiB ({m2} GiB with the data partition).', 'echec': 'FAILED: {e}',
+        'deja': '{app} is already installed from this media (unattended) on {d}. Remove the CD or boot from the disk; powering off in 30 s.',
+        'reparti': 'WARNING: {g} spans several disks ({a}). Erasing {n} makes the whole group unusable.',
+        'autre_absent': 'another disk, not present',
+        'tenu': '{n} is still in use ({q}): nothing was written. Restart from this media and try again',
+        'root': 'Root password: it opens the menu of this console. 12 to 256 characters; Enter alone = set it at first startup.',
+        'root1': 'Root password (nothing is displayed): ', 'root2': 'The same again: ',
+        'root_diff': 'The two entries are different.', 'root_regle': 'Refused: 12 to 256 characters.',
+        'choix': 'Invalid choice.', 'aide': 'Application data: state and settings (not the storage volumes, created later on the other disks).',
+    },
+}
+MIN_SYS = 8          # Gio : ESP + 2 × (2 Gio + verity) + configuration
+MIN_DONNEES = 4      # Gio
+
+
+def support() -> set[str]:
+    """Disques qui portent le support d'installation (CD, clé USB, média virtuel) : jamais proposés."""
+    noms = {str(socle.etat_initramfs().get('disque') or '')}
+    src = subprocess.run(['findmnt', '-n', '-o', 'SOURCE', '--target', MEDIA], capture_output=True, text=True).stdout.strip()
+    if src.startswith('/dev/'):
+        p = subprocess.run(['lsblk', '-n', '-s', '-o', 'NAME', '-l', src], capture_output=True, text=True)
+        noms |= set(p.stdout.split()) | {os.path.basename(src)}
+    return {n for n in noms if n}
+
+
+def disques() -> list[dict]:
+    exclus = support()
+    p = subprocess.run(['lsblk', '-J', '-b', '-d', '-o', 'NAME,SIZE,MODEL,SERIAL,TYPE,TRAN,RO,RM'], capture_output=True, text=True)
+    out = []
+    for d in json.loads(p.stdout or '{}').get('blockdevices', []):
+        if d.get('type') != 'disk' or d.get('ro') in (True, '1') or d['name'] in exclus or d['name'].startswith(('loop', 'sr', 'zram')):
+            continue
+        if int(d.get('size') or 0) < MIN_DONNEES << 30:
+            continue
+        out.append({'nom': d['name'], 'taille': int(d['size']), 'modele': (d.get('model') or '').strip(),
+                    'serie': (d.get('serial') or '').strip(), 'tran': d.get('tran') or ''})
+    return sorted(out, key=lambda d: (d['taille'], d['nom']))
+
+
+def designe(ds: list[dict], valeur) -> dict | None:
+    """Disque nommé par une réponse automatique : /dev/disk/by-id/… ou numéro de série exact d'un seul disque. Un nom
+    /dev/sdX dépend de l'ordre de détection : refusé, il pourrait désigner un autre disque qu'à la préparation."""
+    v = str(valeur or '').strip()
+    if v.startswith('/dev/disk/by-id/') and '..' not in v and os.path.exists(v):
+        n = os.path.basename(os.path.realpath(v))
+        trouves = [d for d in ds if d['nom'] == n]
+    else:
+        trouves = [d for d in ds if v and d['serie'] == v]
+    return trouves[0] if len(trouves) == 1 else None
+
+
+def _debut_et_fin_nuls(chemin: str, taille: int) -> bool:
+    """Premiers et derniers 4 Mio à zéro, et 256 blocs de 1 Mio répartis sur tout le disque : jamais utilisé. Couvre ce
+    qu'aucun outil ne reconnaît (métadonnées en fin de disque, volume chiffré sans en-tête) et un disque dont seuls le début
+    et la fin ont été effacés. Des données plus petites que l'écart entre deux blocs peuvent échapper."""
+    mio = 1 << 20
+    with open(chemin, 'rb') as f:
+        for pos, n in [(0, 4 * mio), (max(0, taille - 4 * mio), 4 * mio)] + [(taille * i // 256 // mio * mio, mio) for i in range(1, 256)]:
+            f.seek(pos)
+            if any(f.read(n)):
+                return False
+    return True
+
+
+def meme_appli(d: dict, app: str, label: str) -> tuple[str, list[str]]:
+    """Ce que cette appli a déjà écrit sur le disque : (« systeme » : disque système de cette disposition, « ancien » :
+    disque système d'une disposition antérieure, « donnees » : disque de données séparé, '' : rien), versions trouvées."""
+    try:
+        p = subprocess.run(['lsblk', '-J', '-o', 'NAME,TYPE,PARTN,PARTLABEL,FSTYPE,LABEL', '/dev/' + d['nom']], capture_output=True, text=True)
+        parts = [x for x in (json.loads(p.stdout or '{}').get('blockdevices') or [{}])[0].get('children') or [] if x.get('type') == 'part']
+    except (OSError, ValueError, IndexError):
+        return '', []
+    noms = {int(x.get('partn') or 0): x.get('partlabel') or '' for x in parts}
+    if len(parts) == 1 and noms.get(1) == f'{label}-DATA' and parts[0].get('fstype') == 'ext4' and parts[0].get('label') == f'{label}-DATA':
+        return 'donnees', []
+    if noms.get(1) != f'{label}-ESP' or f'{label}-CONF' not in noms.values():
+        return '', []
+    motif = re.compile(rf'(?:socle|{re.escape(app)})_(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc))?)')
+    v = [n for n in noms.values() if motif.fullmatch(n)]
+    return ('systeme' if noms.get(numeros()[0]) == f'{label}-CONF' else 'ancien'), v
+
+
+def plus_recente(vus: list[str], app: str, v: str, socle_v: str) -> str:
+    """Première image du disque plus récente que celles du support ('' : aucune) : la réécrire ferait lire à une version
+    ancienne des données écrites par une plus récente."""
+    for n in vus:
+        nom, ver = n.rsplit('_', 1)
+        ref = v if nom == app else socle_v
+        if ref and socle._cle_version(ver) > socle._cle_version(ref):
+            return n
+    return ''
+
+
+def relier(sysd: str, datad: str, label: str) -> None:
+    """Disque de données gardé : relié à la nouvelle installation (UUID et empreinte du jeton posés sur la partition de
+    configuration), sinon le premier démarrage pourrait en monter un autre qui porte la même étiquette."""
+    part, conf = partition(datad, 1), partition(sysd, numeros()[0])
+    subprocess.run(['udevadm', 'settle'], check=False)
+    u = subprocess.run(['blkid', '-c', '/dev/null', '-s', 'UUID', '-o', 'value', part], capture_output=True, text=True).stdout.strip()
+    if not re.fullmatch(r'[0-9a-fA-F-]{8,36}', u):
+        raise ValueError(f'UUID de {part} illisible')
+    with tempfile.TemporaryDirectory() as m:
+        subprocess.run(['mount', '-o', 'ro,nosuid,nodev,noexec', part, m], check=True)
+        try:
+            j = os.path.join(m, 'socle', 'liaison.jeton')
+            b = b''
+            if os.path.isfile(j) and not os.path.islink(j) and not os.path.islink(os.path.dirname(j)):
+                with open(j, 'rb') as f:
+                    b = f.read(4096)
+        finally:
+            subprocess.run(['umount', m], check=False)
+    with tempfile.TemporaryDirectory() as m:
+        subprocess.run(['mount', conf, m], check=True)
+        try:
+            with open(os.path.join(m, 'donnees.uuid'), 'w', encoding='ascii') as f:
+                f.write(u + '\n')
+            if len(b) >= 32:
+                with open(os.path.join(m, 'donnees.jeton'), 'w', encoding='ascii', opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+                    f.write(hashlib.sha256(b).hexdigest() + '\n')
+            os.sync()
+        finally:
+            subprocess.run(['umount', m], check=False)
+
+
+def contenu(d: dict, t: dict) -> str:
+    """Ce que porte le disque (partitions, systèmes de fichiers, LVM, RAID, ZFS, DRBD), ou '' s'il est vide. Au moindre doute
+    il est tenu pour rempli : jamais effacé d'office."""
+    dev = '/dev/' + d['nom']
+    vus: list[str] = []
+    try:
+        p = subprocess.run(['lsblk', '-J', '-o', 'NAME,TYPE,FSTYPE,LABEL,PARTLABEL', dev], capture_output=True, text=True)
+        w = subprocess.run(['wipefs', '-J', dev], capture_output=True, text=True)
+        if p.returncode or w.returncode:
+            return t['illisible']
+        pile = list(json.loads(p.stdout or '{}').get('blockdevices') or [])
+        racines = {x.get('name') for x in pile}
+        while pile:
+            x = pile.pop(0)
+            pile += x.get('children') or []
+            quoi = ' '.join(str(x[c]) for c in ('fstype', 'label', 'partlabel') if x.get(c))
+            if quoi or x.get('name') not in racines:
+                vus.append(quoi or f'{x.get("type") or "?"} {x.get("name")}')
+        vus += [str(s.get('type')) for s in (json.loads(w.stdout or '{}').get('signatures') or []) if s.get('type')]
+        if not vus and not _debut_et_fin_nuls(dev, d['taille']):
+            vus.append(t['inconnu'])
+    except (OSError, ValueError):
+        return t['illisible']
+    txt = ', '.join(dict.fromkeys(''.join(c if c.isprintable() else '?' for c in v) for v in vus))
+    return txt if len(txt) <= 160 else txt[:157] + '...'
+
+
+def groupe_lvm(dev: str) -> tuple[str, str, int] | None:
+    """(identifiant, nom, nombre de disques) du groupe de volumes d'un volume physique, lus dans ses métadonnées sans rien activer
+    (lib/format_text/layout.h de LVM2) ; None : illisible ou sans groupe."""
+    try:
+        with open(dev, 'rb') as f:
+            tete = f.read(2048)
+            s = next((o for o in range(0, 2048, 512) if tete[o:o + 8] == b'LABELONE' and tete[o + 24:o + 32] == b'LVM2 001'), None)
+            if s is None:
+                return None
+            f.seek(s + struct.unpack_from('<I', tete, s + 20)[0] + 40)      # identifiant (32) et taille (8) du volume
+            zones, listes = struct.iter_unpack('<QQ', f.read(16 * 16)), []
+            for _ in range(2):                                               # zones de données, puis de métadonnées
+                listes.append([])
+                for o, t in zones:
+                    if not o:
+                        break
+                    listes[-1].append((o, t))
+            for debut, _ in listes[1]:
+                f.seek(debut)
+                e = f.read(512)
+                if e[4:20] != b' LVM2 x[5A%r0N*>':
+                    continue
+                taille, (o, n, _, drapeaux) = struct.unpack_from('<Q', e, 32)[0], struct.unpack_from('<QQII', e, 40)
+                if not n or drapeaux & 1 or n > taille:
+                    continue
+                f.seek(debut + o)
+                bloc = f.read(min(n, taille - o))
+                if len(bloc) < n:                                            # tampon circulaire, repris après l'en-tête
+                    f.seek(debut + 512)
+                    bloc += f.read(n - len(bloc))
+                t = bloc.decode('utf-8', 'replace')
+                nom, ident = re.search(r'^(\S+) \{', t, re.M), re.search(r'^\s*id = "([^"]+)"', t, re.M)
+                if nom and ident:
+                    return ident.group(1), nom.group(1), len(re.findall(r'^\s*pv\d+ \{', t, re.M))
+    except (OSError, struct.error):
+        pass
+    return None
+
+
+def groupes(d: dict) -> dict:
+    """Groupes auxquels le disque ou ses partitions appartiennent : {(type, identifiant): (nom affiché, membres attendus, membres ici)}."""
+    try:
+        p = subprocess.run(['lsblk', '-J', '-o', 'NAME,FSTYPE,UUID,LABEL', '/dev/' + d['nom']], capture_output=True, text=True)
+        pile = list(json.loads(p.stdout or '{}').get('blockdevices') or [])
+    except (OSError, ValueError):
+        return {}
+    out: dict = {}
+    noms = {'linux_raid_member': 'RAID', 'zfs_member': 'ZFS', 'btrfs': 'btrfs'}
+    while pile:
+        x = pile.pop(0)
+        pile += x.get('children') or []
+        if x.get('fstype') == 'LVM2_member':
+            g = groupe_lvm('/dev/' + x['name'])
+            if g:
+                cle, val = ('LVM', g[0]), (f'LVM {g[1]}', g[2])
+            else:
+                continue
+        elif x.get('fstype') in noms and x.get('uuid'):
+            cle, val = (x['fstype'], x['uuid']), (f'{noms[x["fstype"]]} {x.get("label") or x["uuid"]}', 0)
+        else:
+            continue
+        out[cle] = (''.join(c if c.isprintable() else '?' for c in val[0]), val[1], out.get(cle, ('', 0, 0))[2] + 1)
+    return out
+
+
+def repartis(ds: list[dict], t: dict) -> None:
+    """Pose d['reparti'] : avertissement si le disque appartient à un groupe qui s'étend sur d'autres disques."""
+    vus = {d['nom']: groupes(d) for d in ds}
+    for d in ds:
+        phrases = []
+        for cle, (nom, attendus, _) in vus[d['nom']].items():
+            autres = [n for n in vus if n != d['nom'] and cle in vus[n]]
+            if attendus > sum(v[cle][2] for v in vus.values() if cle in v):
+                autres.append(t['autre_absent'])
+            if autres:
+                phrases.append(t['reparti'].format(g=nom, a=', '.join(autres), n=d['nom']))
+        d['reparti'] = '\n       '.join(phrases)
+
+
+def tenu(nom: str) -> bool:
+    """Ouverture exclusive du disque entier : refusée par le noyau dès que lui ou une de ses partitions est monté ou tenu (LVM, RAID…)."""
+    try:
+        os.close(os.open('/dev/' + nom, os.O_RDONLY | os.O_EXCL))
+        return False
+    except OSError:
+        return True
+
+
+def occupants(nom: str) -> list[str]:
+    """Périphériques posés sur le disque et ses partitions, du plus haut au plus bas."""
+    base, out = '/sys/class/block', []
+
+    def suivre(n):
+        for h in sorted(os.listdir(f'{base}/{n}/holders')) if os.path.isdir(f'{base}/{n}/holders') else []:
+            suivre(h)
+            if h not in out:
+                out.append(h)
+    for n in [nom] + sorted(x for x in os.listdir(f'{base}/{nom}') if os.path.exists(f'{base}/{nom}/{x}/partition')):
+        suivre(n)
+    return out
+
+
+def liberer(nom: str) -> str:
+    """Arrête ce qui tient encore ce disque (groupes LVM, RAID md), sans rien écrire. Rend ce qui le tient toujours ('' : libre)."""
+    if not tenu(nom):
+        return ''
+    try:
+        for h in occupants(nom):
+            uuid = (socle.lire(f'/sys/class/block/{h}/dm/uuid', '') or '').strip()
+            if uuid.startswith('LVM-'):
+                p = subprocess.run(['lvs', '--noheadings', '-o', 'vg_name', f'/dev/{h}'], capture_output=True, text=True)
+                if p.stdout.strip():
+                    subprocess.run(['vgchange', '-an', p.stdout.strip()], capture_output=True)
+            elif os.path.isdir(f'/sys/class/block/{h}/md'):
+                subprocess.run(['mdadm', '--stop', f'/dev/{h}'], capture_output=True)
+        subprocess.run(['udevadm', 'settle'], check=False)
+        return '' if not tenu(nom) else ', '.join(occupants(nom)) or '?'
+    except OSError as e:
+        return str(e)
+
+
+MARQUE = 'socle-installation.json'
+
+
+def ident_support(choix: dict) -> str:
+    """Identité de l'installation sans question : support (UUID du système de fichiers iso9660, unique par ISO
+    construite ou remplie) + réponses automatiques. Gardée sur la partition de configuration du disque installé : un
+    support resté inséré (lecteur avant le disque dans l'ordre de démarrage) ne réinstalle pas la machine en boucle."""
+    src = subprocess.run(['findmnt', '-n', '-o', 'SOURCE', '--target', MEDIA], capture_output=True, text=True).stdout.strip()
+    uuid = subprocess.run(['blkid', '-c', '/dev/null', '-s', 'UUID', '-o', 'value', src], capture_output=True, text=True).stdout.strip() if src else ''
+    return hashlib.sha256((uuid + '|' + json.dumps(choix, sort_keys=True)).encode()).hexdigest()
+
+
+def deja_installe(label: str, ident: str) -> str | None:
+    """Partition de configuration d'un disque déjà installé depuis ce même support, ou None."""
+    p = subprocess.run(['blkid', '-c', '/dev/null', '-t', f'LABEL={label}-CONF', '-o', 'device'], capture_output=True, text=True)
+    for dev in p.stdout.split():
+        with tempfile.TemporaryDirectory() as m:
+            if subprocess.run(['mount', '-o', 'ro', dev, m], capture_output=True).returncode:
+                continue
+            try:
+                d = json.loads(socle.lire(os.path.join(m, MARQUE), '{}') or '{}')
+            except ValueError:
+                d = {}
+            finally:
+                subprocess.run(['umount', m], check=False)
+            if d.get('ident') == ident:
+                return dev
+    return None
+
+
+def partition(disque: str, n: int) -> str:
+    return f'/dev/{disque}{"p" if disque[-1].isdigit() else ""}{n}'
+
+
+def numeros() -> tuple[int, int]:
+    """Partitions de configuration et de données du disque système (socle-disque) : 10 et 11 avec deux images."""
+    return (10, 11) if socle.deux_images() else (6, 7)
+
+
+def commande_ecriture(app: str, label: str, v: str, disque: str, donnees: str,
+                      garder: bool = False) -> list[str]:
+    outil = '/usr/lib/socle-immuable/socle-disque'
+    fin = ['--disque', '/dev/' + disque, '--app', app, '--label', label, '--version', v, '--donnees', donnees]
+    if garder:                  # système réécrit, partitions de configuration et de données laissées telles quelles
+        fin = fin[:-2]
+    if socle.deux_images():
+        return [outil, 'reparer-images' if garder else 'ecrire-images', '--socle', MEDIA, '--socle-version', socle.os_release().get('IMAGE_VERSION', ''),
+                '--appli', MEDIA] + fin
+    return [outil, 'reparer' if garder else 'ecrire', '--artefacts', MEDIA] + fin
+
+
+def marquer(sysd: str, label: str, ident: str, v: str) -> None:
+    part = partition(sysd, numeros()[0])
+    subprocess.run(['udevadm', 'settle'], check=False)
+    with tempfile.TemporaryDirectory() as m:
+        subprocess.run(['mount', part, m], check=True)
+        try:
+            with open(os.path.join(m, MARQUE), 'w', encoding='utf-8') as f:
+                json.dump({'ident': ident, 'version': v}, f)
+        finally:
+            subprocess.run(['umount', m], check=False)
+
+
+def consigne_auto(cf: dict) -> dict | None:
+    """Réponses de l'installation sans question fournies par l'appli (SOCLE_INSTALLATION_AUTO), ou None."""
+    cmd = cf.get('SOCLE_INSTALLATION_AUTO')
+    if not cmd:
+        return None
+    p = subprocess.run(shlex.split(cmd) + [os.path.dirname(MEDIA)], capture_output=True, text=True)
+    if p.returncode or not p.stdout.strip():
+        return None
+    try:
+        d = json.loads(p.stdout)
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def print(*a, **k):  # noqa: A001 - tout l'affichage passe par la police de la console
+    builtins.print(*(socle.texte_ecran(x) for x in a), **k)
+
+
+def question(txt: str, defaut: str) -> str:
+    txt = socle.texte_ecran(txt)
+    try:
+        v = input(txt).strip()
+    except EOFError:
+        if not defaut:
+            raise SystemExit(1) from None        # plus personne au clavier et aucun choix sûr : on s'arrête sans rien écrire
+        v = ''
+    return v or defaut
+
+
+def oui(txt: str) -> bool:
+    return not question(txt, 'o').lower().startswith('n')
+
+
+def mot_de_passe_root(t: dict) -> str:
+    """Demandé deux fois, sans écho. Vide : défini au premier démarrage."""
+    print('\n' + t['root'])
+    while True:
+        try:
+            a = getpass.getpass(socle.texte_ecran(t['root1']))
+            if not a:
+                return ''
+            socle._acces().controler_secret(a)
+            if getpass.getpass(socle.texte_ecran(t['root2'])) == a:
+                return a
+            print(t['root_diff'])
+        except EOFError:
+            return ''
+        except socle.SocleErreur:
+            print(t['root_regle'])
+
+
+def gardable(d: dict, t: dict, app: str, v: str, socle_v: str) -> str:
+    """Pourquoi un disque système de la même appli ne peut pas être gardé ('' : il le peut)."""
+    if d['meme'] == 'ancien':
+        return t['ancien'].format(n=d['nom'], app=app)
+    r = plus_recente(d['images'], app, v, socle_v)
+    return t['recent'].format(n=d['nom'], v2=r) if r else ''
+
+
+def assez_grand(d: dict, t: dict, avec_donnees: bool) -> None:
+    if d['taille'] < (MIN_SYS + (MIN_DONNEES if avec_donnees else 0)) << 30:
+        raise ValueError(t['petit'].format(m=MIN_SYS, m2=MIN_SYS + MIN_DONNEES))
+
+
+def plan_auto(ds: list[dict], choix: dict, t: dict, app: str, v: str, socle_v: str) -> tuple:
+    """Installation sans question : (disque système, le garder, disque de données ou None, le garder). ValueError : rien
+    n'est écrit."""
+    effacer, garder = choix.get('effacer') is True, choix.get('garder') is True
+    part = choix.get('donnees') == 'partition'
+
+    def nomme(cle):
+        val = choix.get(cle)
+        if not val or val == 'partition':
+            return None
+        d = designe(ds, val)
+        if d is None:
+            raise ValueError(t['introuvable'].format(n=val))
+        return d
+    sysd, datad = nomme('systeme'), nomme('donnees')
+    if sysd is None:                              # non désigné : le plus petit disque vide assez grand
+        sysd = next((d for d in ds if not d['contenu'] and d is not datad
+                     and d['taille'] >= (MIN_SYS + (MIN_DONNEES if part else 0)) << 30), None)
+        if sysd is None:
+            raise ValueError(t['pasvide'])
+    if datad is sysd:
+        raise ValueError(t['choix'])
+    if sysd['meme'] in ('systeme', 'ancien') and garder:
+        if gardable(sysd, t, app, v, socle_v):
+            raise ValueError(gardable(sysd, t, app, v, socle_v))
+        return sysd, True, None, False
+    if datad is None and not part:                # non désigné : un autre disque vide, sinon une partition du système
+        datad = next((d for d in ds if d is not sysd and not d['contenu']), None)
+    garde_don = bool(datad and datad['meme'] == 'donnees' and garder)
+    for d in (sysd, None if garde_don else datad):
+        if d and d['contenu'] and not effacer:
+            raise ValueError(t['rempli'].format(n=d['nom'], c=d['contenu'], app=app))
+    assez_grand(sysd, t, datad is None)
+    return sysd, False, datad, garde_don
+
+
+def plan_console(ds: list[dict], choix: dict, t: dict, app: str, v: str, socle_v: str) -> tuple | None:
+    """Même réponse que plan_auto, par des questions ; None : annulé."""
+    def choisir(txt, defaut, permis):
+        while True:
+            s = question(txt.format(d=f' [{defaut}]' if defaut else ''), defaut)
+            if s == '0' and '0' in permis:
+                return None
+            if s.isdigit() and 1 <= int(s) <= len(ds) and s in permis:
+                return ds[int(s) - 1]
+            print(t['choix'])
+    num = {d['nom']: str(i) for i, d in enumerate(ds, 1)}
+    # proposé : une installation de la même appli (rien n'y est perdu), sinon le plus petit disque vide
+    prefere = [d for d in ds if d['meme'] == 'systeme' and not gardable(d, t, app, v, socle_v)] + [
+        d for d in ds if not d['contenu'] and d['taille'] >= MIN_SYS << 30]
+    sysd = choisir(t['sys'], num[prefere[0]['nom']] if prefere else '', set(num.values()))
+    if sysd['meme'] in ('systeme', 'ancien'):
+        non = gardable(sysd, t, app, v, socle_v)
+        if non:
+            print(non)
+        elif oui(t['garder_sys'].format(app=app, n=sysd['nom'])):
+            return (sysd, True, None, False) if question(t['conf_garder'].format(n=sysd['nom']), '-') == sysd['nom'] else None
+    autres = [d for d in ds if d is not sysd]
+    prefere = [d for d in autres if d['meme'] == 'donnees'] + [d for d in autres if not d['contenu']]
+    datad = choisir(t['donnees'], num[prefere[0]['nom']] if prefere else '0', {num[d['nom']] for d in autres} | {'0'})
+    garde_don = bool(datad and datad['meme'] == 'donnees' and oui(t['garder_don'].format(app=app, n=datad['nom'])))
+    assez_grand(sysd, t, datad is None)
+    a_effacer = [sysd] + ([datad] if datad and not garde_don else [])
+    for d in a_effacer:
+        if d.get('reparti'):
+            print(d['reparti'])
+    if question(t['conf'].format(l=' + '.join('/dev/' + d['nom'] for d in a_effacer), n=sysd['nom']), '-') != sysd['nom']:
+        return None
+    # un disque rempli a sa propre confirmation : son contenu est redit, son nom retapé
+    for d in a_effacer[1:] if a_effacer[1:] and a_effacer[1]['contenu'] else []:
+        if question(t['confd'].format(n=d['nom'], c=d['contenu']), '-') != d['nom']:
+            return None
+    return sysd, False, datad, garde_don
+
+
+def main() -> int:
+    cf = socle.app_conf()
+    app, label = cf['SOCLE_APP'], cf['SOCLE_LABEL']
+    v = socle.etat_initramfs().get('appli_version', '') if socle.deux_images() else socle.os_release().get('IMAGE_VERSION', '')
+    auto = 'socle.auto=1' in (socle.lire('/proc/cmdline', '') or '').split()
+    choix = consigne_auto(cf)
+    auto = auto or choix is not None
+    choix = choix or {}
+    os.system('clear')
+    lang = choix.get('langue') if choix.get('langue') in T else 'fr' if auto else \
+        ('en' if question('Langue / Language [fr/en] (fr) : ', 'fr').lower().startswith('e') else 'fr')
+    t = T[lang]
+    print('\n' + t['titre'].format(app=app, v=v) + '\n')
+    ds = disques()
+    if not ds:
+        print(t['aucun'])
+        return 1
+    ident = ident_support(choix) if auto else ''
+    if auto:
+        dej = deja_installe(label, ident)
+        if dej:
+            print(t['deja'].format(app=app, d=dej))
+            subprocess.run(['sleep', '30'])
+            subprocess.run(['systemctl', 'poweroff'])
+            return 0
+    socle_v = socle.os_release().get('IMAGE_VERSION', '') if socle.deux_images() else ''
+    for d in ds:
+        d['contenu'] = contenu(d, t)
+        d['meme'], d['images'] = meme_appli(d, app, label)
+    repartis(ds, t)
+    print(t['disques'])
+    for i, d in enumerate(ds, 1):
+        quoi = (t['contient'].format(c=d['contenu']) + (' — ' + t['gardable'].format(app=app) if d['meme'] else '')) if d['contenu'] else t['vide']
+        serie = t['serie'].format(s=d['serie']) if d['serie'] else ''
+        print(f'  {i}. /dev/{d["nom"]:<10} {d["taille"] / 2**30:8.1f} Gio  {" ".join(x for x in (d["modele"], d["tran"], serie) if x)}\n       {quoi}')
+        if d['reparti']:
+            print('       ' + d['reparti'])
+    print('\n' + t['aide'])
+    try:
+        plan = (plan_auto if auto else plan_console)(ds, choix, t, app, v, socle_v)
+    except ValueError as e:
+        print(t['echec'].format(e=e))
+        return 1
+    if plan is None:
+        print(t['annule'])
+        return 1
+    sysd, garde_sys, datad, garde_don = plan
+    root = '' if auto or garde_sys else mot_de_passe_root(t)      # sans question : fichier de premier démarrage de l'appli
+    # les deux disques avant la première écriture : jamais d'installation à moitié
+    for d in [sysd] + ([datad] if datad and not garde_don else []):
+        q = liberer(d['nom'])
+        if q:
+            print(t['echec'].format(e=t['tenu'].format(n=d['nom'], q=q)))
+            return 1
+    print(t['ecrit'].format(d='/dev/' + sysd['nom']))
+    try:
+        subprocess.run(commande_ecriture(app, label, v, sysd['nom'], '0' if datad else 'reste', garde_sys), check=True)
+        if datad and garde_don:
+            relier(sysd['nom'], datad['nom'], label)
+        elif datad:
+            subprocess.run(['/usr/lib/socle-immuable/socle-disque', 'donnees', '--disque', '/dev/' + datad['nom'], '--label', label], check=True)
+        if garde_sys or garde_don:
+            print(t['garde_fini'])
+        if root:
+            subprocess.run(['udevadm', 'settle'], check=False)
+            socle._acces().root_installation(partition(sysd['nom'], numeros()[0]), root)
+        hook = cf.get('SOCLE_INSTALLATION_QUESTIONS')
+        if hook and not garde_sys:               # système réécrit sur place : la configuration signée est toujours là
+            part = partition(datad['nom'], 1) if datad else partition(sysd['nom'], numeros()[1])
+            subprocess.run(['udevadm', 'settle'], check=False)
+            with tempfile.TemporaryDirectory() as m:
+                subprocess.run(['mount', part, m], check=True)
+                try:
+                    # données gardées : dit à l'appli, qui ne doit pas remplacer ce qui s'y trouve
+                    subprocess.run(shlex.split(hook) + [lang, m, 'auto' if auto else 'questions'], check=True,
+                                   env={**os.environ, 'SOCLE_DONNEES_GARDEES': '1' if garde_don else '0'})
+                finally:
+                    subprocess.run(['umount', m], check=False)
+    except (OSError, ValueError, subprocess.CalledProcessError, socle.SocleErreur) as e:
+        print(t['echec'].format(e=e))
+        return 1
+    if auto:
+        try:
+            marquer(sysd['nom'], label, ident, v)
+        except (OSError, subprocess.CalledProcessError) as e:
+            print(t['echec'].format(e=e))
+    print('\n' + t['fini'])
+    subprocess.run(['eject', '-r'], check=False, capture_output=True)
+    subprocess.run(['sleep', '10'])
+    subprocess.run(['systemctl', 'reboot'])
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(1)

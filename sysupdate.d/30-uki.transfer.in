@@ -1,0 +1,22 @@
+# Socle immuable : image noyau unifiée (noyau + initramfs + ligne de commande avec l'empreinte racine), écrite en
+# dernier ; 2 essais (Automatic Boot Assessment), 2 versions gardées.
+[Transfer]
+ProtectVersion=%A
+Verify=@VERIFY@
+
+[Source]
+Type=@SOURCE_TYPE@
+Path=@SOURCE@
+MatchPattern=@APP@_@v.efi
+
+[Target]
+Type=regular-file
+Path=/EFI/Linux
+PathRelativeTo=esp
+MatchPattern=@APP@_@v+@l-@d.efi \
+             @APP@_@v+@l.efi \
+             @APP@_@v.efi
+Mode=0444
+TriesLeft=2
+TriesDone=0
+InstancesMax=2

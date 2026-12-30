@@ -1,0 +1,421 @@
+# Socle « OS immuable » — couches au-dessus du socle : choix, vérification, refus.          -*- shell-script -*-
+# shellcheck shell=sh
+#
+# Sourcé par le script « boot=socle » (scripts/socle) une fois l'image du socle vérifiée et montée. L'appliance est
+# faite de DEUX images, superposées (l'appli au-dessus) :
+#   socle    commun à tous les produits (Debian, noyau, systemd, Python) ; empreinte dans la ligne de commande de l'UKI
+#   appli    ksocle, code, paquets et services d'UN produit ; empreinte dans un manifeste signé par la clé de
+#            publication du produit
+#
+# Fichiers de l'ESP (partition 1, FAT) — les mêmes sous /socle sur le support d'installation :
+#   socle/produit                            nom du produit installé sur cette machine (écrit à l'installation)
+#   socle/couches/appli/<nom>_<v>.manifeste  manifeste de la version <v> (+ .sig) ; <nom> = nom du produit
+#   socle/couches/appli/actif                version en service (dernière dont le démarrage a été déclaré sain)
+#   socle/couches/appli/essai                version à l'essai : VERSION=, ESSAIS= (essais restants) ; REPORT=1 : pas à ce
+#                                            démarrage (redémarrage « nettoyage » automatique), ligne retirée ici
+#   socle/couches/appli/refus                dernier refus (date, version, raison)
+#
+# Rien de ce que porte l'ESP n'est cru : c'est une partition FAT inscriptible. Un manifeste n'est accepté que si sa
+# signature est celle de la clé publique rangée DANS le socle qu'on vient de vérifier
+# (usr/lib/socle-immuable/cles/<nom>.gpg), et une image n'est montée que si chacun de ses blocs correspond à
+# l'empreinte racine écrite dans ce manifeste (veritysetup verify, puis dm-verity à chaque lecture).
+#
+# Règle de compatibilité, vérifiée ici à chaque démarrage (et par « socle » avant toute écriture) :
+#   niveau du socle = l'une des lignes SYSEXT_LEVEL ; SOCLE_MIN ≤ version du socle ≤ SOCLE_MAX ; ARCHITECTURE ; si l'image a des modules
+#   noyau, noyau du socle = l'une des lignes NOYAU (version exacte) ; fichiers du socle repris par l'image inchangés
+#   (empreinte = l'une des lignes REPRIS=chemin:sha256 de ce chemin)
+# Une seule image est à l'essai à la fois (« socle » refuse d'écrire une mise à jour tant qu'une autre attend son
+# redémarrage) : si la version à l'essai de l'appli est refusée, l'essai est fermé et la version en service reprise.
+#
+# Variables attendues : SOCLE (dossier de travail en RAM), SOCLE_BAS (image du socle montée), COUCHE_ESP (ESP montée),
+# disque (disque système), fonction socle_log. COUCHE_FICHIERS : dossier du support d'installation où l'image est un
+# fichier et non une partition. Outils remplaçables pour les tests : COUCHE_GPGV, COUCHE_VERITYSETUP, COUCHE_BLKID,
+# COUCHE_UNAME_R, COUCHE_ARCH, fonction couche_ouvrir.
+
+COUCHE_GPGV="${COUCHE_GPGV:-gpgv}"
+COUCHE_VERITYSETUP="${COUCHE_VERITYSETUP:-veritysetup}"
+COUCHE_BLKID="${COUCHE_BLKID:-blkid}"
+COUCHE_ARCH="${COUCHE_ARCH:-x86-64}"
+COUCHE_FICHIERS="${COUCHE_FICHIERS:-}"
+
+couche_val()
+{
+	# $1 = fichier, $2 = clé → valeur (première ligne « CLÉ=valeur », caractères sûrs seulement ; jamais exécuté)
+	sed -n "s/^$2=\([A-Za-z0-9._+:/-]*\)\$/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+couche_version_ok()
+{
+	echo "$1" | grep -Eq '^(0|[1-9][0-9]{0,3})(\.(0|[1-9][0-9]{0,3})){2}$'
+}
+
+couche_version_appli_ok()
+{
+	# version d'une appli : x.y.z ou x.y.z-alpha | -beta | -rc (le socle n'a jamais de suffixe)
+	echo "$1" | grep -Eq '^(0|[1-9][0-9]{0,3})(\.(0|[1-9][0-9]{0,3})){2}(-(alpha|beta|rc))?$'
+}
+
+couche_num()
+{
+	# x.y.z (déjà validée) → entier comparable
+	_o="$IFS"; IFS=.
+	# shellcheck disable=SC2086
+	set -- $1
+	IFS="$_o"
+	echo $(( $1 * 100000000 + $2 * 10000 + $3 ))
+}
+
+couche_socle_val()
+{
+	# $1 = clé de os-release du socle (IMAGE_VERSION, SYSEXT_LEVEL, ID)
+	sed -n "s/^$1=//p" "$SOCLE_BAS/usr/lib/os-release" 2>/dev/null | tr -d '"' | head -n 1
+}
+
+couche_produit()
+{
+	# nom du produit installé (ESP) ; vide si absent ou invalide
+	[ -f "$COUCHE_ESP/socle/produit" ] || return 0
+	_p="$(head -c 64 "$COUCHE_ESP/socle/produit" | tr -d '\r\n')"
+	case "$_p" in
+	""|[!a-z]*|*[!a-z0-9-]*|socle) return 0 ;;
+	esac
+	[ "${#_p}" -le 16 ] && echo "$_p"
+	return 0
+}
+
+couche_actif()
+{
+	# $1 = couche → version en service, ou rien
+	_f="$COUCHE_ESP/socle/couches/$1/actif"
+	[ -f "$_f" ] || return 0
+	_v="$(head -c 32 "$_f" | tr -d '\r\n')"
+	couche_version_appli_ok "$_v" && echo "$_v"
+	return 0
+}
+
+couche_essai_lire()
+{
+	# $1 = couche → essai_version / essai_restants ; retour 1 sans essai lisible
+	essai_version="" essai_restants=""
+	_f="$COUCHE_ESP/socle/couches/$1/essai"
+	[ -f "$_f" ] || return 1
+	[ "$(wc -c < "$_f")" -le 256 ] || return 1
+	essai_version="$(couche_val "$_f" VERSION)"
+	essai_restants="$(couche_val "$_f" ESSAIS)"
+	couche_version_appli_ok "$essai_version" || { essai_version=""; return 1; }
+	case "$essai_restants" in
+	[0-9]) ;;
+	*) essai_version=""; return 1 ;;
+	esac
+	return 0
+}
+
+couche_essai_ecrire()
+{
+	# $1 = couche, $2 = version, $3 = essais restants ; écrit à côté puis renommé
+	_f="$COUCHE_ESP/socle/couches/$1/essai"
+	# relu ensuite : retour 1 si l'ESP n'a pas gardé l'écriture (pleine, en lecture seule)
+	{ printf 'VERSION=%s\nESSAIS=%s\n' "$2" "$3" > "$_f.tmp"; } 2>/dev/null && mv "$_f.tmp" "$_f" 2>/dev/null
+	sync
+	{ echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null          # relire le disque, pas le cache
+	[ "$(cat "$_f" 2>/dev/null)" = "$(printf 'VERSION=%s\nESSAIS=%s' "$2" "$3")" ]
+}
+
+couche_refus_noter()
+{
+	# $1 = couche, $2 = nom, $3 = version, $4 = raison : gardé sur l'ESP (interface) et dans l'état du démarrage
+	{ printf '%s %s %s : %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$2" "$3" "$4" > "$COUCHE_ESP/socle/couches/$1/refus"; } 2>/dev/null
+	echo "$1_refus=$2 $3 : $4" >> "$SOCLE/etat-couches"
+	sync
+}
+
+couche_signataire()
+{
+	# $1 = manifeste, $2 = signature → nom dont la clé (rangée dans le socle) a signé, ou rien
+	for _k in "$SOCLE_BAS"/usr/lib/socle-immuable/cles/*.gpg; do
+		[ -s "$_k" ] || continue
+		if "$COUCHE_GPGV" --homedir "$SOCLE/gnupg" --keyring "$_k" "$2" "$1" >/dev/null 2>&1; then
+			_n="${_k##*/}"
+			echo "${_n%.gpg}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+couche_partition()
+{
+	# $1 = UUID de partition attendu, $2 = extension du fichier (support d'installation) → périphérique : partition du
+	# disque système seulement (jamais un autre disque), ou fichier du support d'installation nommé par cet UUID
+	if [ -n "$COUCHE_FICHIERS" ]; then
+		for _f in "$COUCHE_FICHIERS"/*_"$1.$2"; do
+			[ -f "$_f" ] || continue
+			losetup -f -r --show "$_f"
+			return
+		done
+		return 1
+	fi
+	for _d in /sys/class/block/"$disque"/*/partition; do
+		[ -r "$_d" ] || continue
+		_p="${_d%/partition}"
+		_p="/dev/${_p##*/}"
+		[ "$("$COUCHE_BLKID" -c /dev/null -p -s PART_ENTRY_UUID -o value "$_p" 2>/dev/null)" = "$1" ] && { echo "$_p"; return 0; }
+	done
+	return 1
+}
+
+couche_uuid()
+{
+	echo "$1" | sed -e 's/^\(........\)\(....\)\(....\)\(....\)\(............\)$/\1-\2-\3-\4-\5/'
+}
+
+couche_ou()
+{
+	# valeurs séparées par des retours à la ligne → « a ou b »
+	echo "$1" | tr '\n' ' ' | sed 's/ $//; s/ / ou /g'
+}
+
+couche_compatible()
+{
+	# $1 = manifeste (signature déjà vérifiée). En échec : couche_raison.
+	_sv="$(couche_socle_val IMAGE_VERSION)"
+	_niv="$(sed -n 's/^SYSEXT_LEVEL=\([0-9]*\)$/\1/p' "$1")"
+	_ns="$(couche_socle_val SYSEXT_LEVEL)"
+	if [ -z "$_niv" ] || [ -z "$_ns" ] || ! echo "$_niv" | grep -Fqx -- "$_ns"; then
+		couche_raison="version incompatible : image faite pour un socle de niveau $(couche_ou "${_niv:-?}"), ce socle ($_sv) est de niveau ${_ns:-?}"
+		return 1
+	fi
+	_a="$(couche_val "$1" ARCHITECTURE)"
+	if [ "$_a" != "$COUCHE_ARCH" ]; then
+		couche_raison="version incompatible : image pour l'architecture ${_a:-?}, cette machine est $COUCHE_ARCH"
+		return 1
+	fi
+	_min="$(couche_val "$1" SOCLE_MIN)"
+	_max="$(couche_val "$1" SOCLE_MAX)"
+	if ! couche_version_ok "$_min" || ! couche_version_ok "$_max" || ! couche_version_ok "$_sv"; then
+		couche_raison="manifeste sans plage de versions du socle (SOCLE_MIN, SOCLE_MAX)"
+		return 1
+	fi
+	if [ "$(couche_num "$_sv")" -lt "$(couche_num "$_min")" ] || [ "$(couche_num "$_sv")" -gt "$(couche_num "$_max")" ]; then
+		couche_raison="version incompatible : cette image accepte le socle de $_min à $_max, ce socle est en $_sv"
+		return 1
+	fi
+	_k="$(sed -n 's/^NOYAU=\([A-Za-z0-9._+-]*\)$/\1/p' "$1")"
+	_ku="${COUCHE_UNAME_R:-$(uname -r)}"
+	if grep -q '^NOYAU=' "$1" && ! echo "$_k" | grep -Fqx -- "$_ku"; then
+		couche_raison="version incompatible : modules de l'image compilés pour le noyau $(couche_ou "$_k"), ce socle a le noyau $_ku"
+		return 1
+	fi
+	# fichiers du socle que la couche remplace : inchangés depuis la construction de la couche
+	for _c in $(sed -n 's/^REPRIS=\([A-Za-z0-9._+/-]*\):[0-9a-f]\{64\}$/\1/p' "$1" | sort -u); do
+		case "$_c" in /*) ;; *) couche_raison="manifeste : fichier repris invalide"; return 1 ;; esac
+		case "$_c" in *..*) couche_raison="manifeste : fichier repris invalide"; return 1 ;; esac
+		_h=""
+		[ -f "$SOCLE_BAS$_c" ] && _h="$(sha256sum "$SOCLE_BAS$_c" | cut -c1-64)"
+		if ! grep -Fqx -- "REPRIS=$_c:$_h" "$1"; then
+			couche_raison="version incompatible : le socle a changé $_c, que cette image remplace (image à reconstruire)"
+			return 1
+		fi
+	done
+	return 0
+}
+
+couche_ouvrir()
+{
+	# $1 = couche, $2 = nom : image vérifiée ouverte sous dm-verity et montée sur $SOCLE/<couche> ; son contenu doit
+	# déclarer le même nom que le manifeste (fichier extension-release et app.conf, dans l'image vérifiée)
+	mkdir -p "$SOCLE/$1"
+	if ! "$COUCHE_VERITYSETUP" open "$couche_data" "socle-$1${SOCLE_DM:-}" "$couche_hash" "$couche_rh" --restart-on-corruption \
+			${SOCLE_SUITE:+--shared} \
+		|| ! mount -t squashfs -o ro "/dev/mapper/socle-$1${SOCLE_DM:-}" "$SOCLE/$1"; then
+		"$COUCHE_VERITYSETUP" close "socle-$1${SOCLE_DM:-}" 2>/dev/null
+		couche_raison="image illisible après vérification"
+		return 1
+	fi
+	_x="$SOCLE/$1/usr/lib/extension-release.d/extension-release.$2"
+	if [ "$(sed -n 's/^SYSEXT_ID=//p' "$_x" 2>/dev/null | tr -d '"')" != "$2" ]; then
+		couche_fermer "$1"
+		couche_raison="image d'un autre type : son contenu ne déclare pas « $2 » (extension-release)"
+		return 1
+	fi
+	if [ "$1" = appli ] && [ "$(sed -n 's/^SOCLE_APP=//p' "$SOCLE/$1/usr/lib/socle-immuable/app.conf" 2>/dev/null | tr -d '"')" != "$2" ]; then
+		couche_fermer "$1"
+		couche_raison="image d'une autre appli : son contenu ne déclare pas le produit « $2 »"
+		return 1
+	fi
+	return 0
+}
+
+couche_fermer()
+{
+	umount "$SOCLE/$1" 2>/dev/null
+	"$COUCHE_VERITYSETUP" close "socle-$1${SOCLE_DM:-}" 2>/dev/null
+	return 0
+}
+
+couche_verifier()
+{
+	# $1 = couche (appli), $2 = nom (produit), $3 = version.
+	# Succès : couche_rh, couche_data, couche_hash, couche_verif_s, image ouverte et montée. Échec : couche_raison.
+	couche_raison="" couche_rh="" couche_data="" couche_hash="" couche_verif_s=0
+	_m="$COUCHE_ESP/socle/couches/$1/${2}_$3.manifeste"
+	if [ ! -f "$_m" ] || [ ! -f "$_m.sig" ]; then
+		couche_raison="manifeste ou signature absents de l'ESP"
+		return 1
+	fi
+	if [ "$(wc -c < "$_m")" -gt 65536 ] || [ "$(wc -c < "$_m.sig")" -gt 65536 ]; then
+		couche_raison="manifeste trop grand"
+		return 1
+	fi
+	# copie en RAM : ce qui est vérifié est ce qui est lu ensuite
+	mkdir -p "$SOCLE/gnupg" "$SOCLE/manifeste"
+	chmod 700 "$SOCLE/gnupg"
+	cp "$_m" "$SOCLE/manifeste/$1" && cp "$_m.sig" "$SOCLE/manifeste/$1.sig" || { couche_raison="manifeste illisible"; return 1; }
+	_m="$SOCLE/manifeste/$1"
+	_cle="$SOCLE_BAS/usr/lib/socle-immuable/cles/$2.gpg"
+	if [ ! -s "$_cle" ]; then
+		couche_raison="« $2 » inconnu de ce socle (aucune clé de publication à ce nom)"
+		return 1
+	fi
+	if ! "$COUCHE_GPGV" --homedir "$SOCLE/gnupg" --keyring "$_cle" "$_m.sig" "$_m" > "$SOCLE/manifeste/$1.gpgv.log" 2>&1; then
+		_autre="$(couche_signataire "$_m" "$_m.sig")" || _autre=""
+		if [ -n "$_autre" ]; then
+			couche_raison="image d'une autre origine : manifeste signé par la clé de « $_autre », la clé de « $2 » est exigée ici"
+		else
+			couche_raison="signature refusée : le manifeste n'est pas signé par la clé de publication de « $2 » (clé inconnue de ce socle, ou manifeste modifié)"
+		fi
+		return 1
+	fi
+	if grep -qv '^[A-Z_]\{1,32\}=[A-Za-z0-9._+:/-]*$' "$_m"; then
+		couche_raison="manifeste mal formé"
+		return 1
+	fi
+	_typ="$(couche_val "$_m" COUCHE)"
+	if [ "$_typ" != "$1" ]; then
+		couche_raison="image d'un autre type : manifeste d'une couche « ${_typ:-?} », une couche « $1 » est attendue à cet emplacement"
+		return 1
+	fi
+	_app="$(couche_val "$_m" APP)"
+	if [ "$_app" != "$2" ]; then
+		couche_raison="image d'une autre appli : manifeste de « ${_app:-?} », cette machine attend « $2 »"
+		return 1
+	fi
+	if [ "$(couche_val "$_m" VERSION)" != "$3" ]; then
+		couche_raison="manifeste de la version $(couche_val "$_m" VERSION), version $3 attendue"
+		return 1
+	fi
+	couche_compatible "$_m" || return 1
+	couche_rh="$(couche_val "$_m" ROOTHASH)"
+	case "$couche_rh" in
+	*[!0-9a-f]*|"") couche_raison="manifeste sans empreinte racine"; return 1 ;;
+	esac
+	[ "${#couche_rh}" = 64 ] || { couche_raison="manifeste sans empreinte racine"; return 1; }
+	_u1="$(couche_uuid "$(echo "$couche_rh" | cut -c1-32)")"
+	_u2="$(couche_uuid "$(echo "$couche_rh" | cut -c33-64)")"
+	couche_data="$(couche_partition "$_u1" appli.raw)" || couche_data=""
+	couche_hash="$(couche_partition "$_u2" appli-verity.raw)" || couche_hash=""
+	if [ -z "$couche_data" ] || [ -z "$couche_hash" ]; then
+		couche_raison="image absente : aucune partition du disque système (ou aucun fichier du support d'installation) ne porte l'empreinte du manifeste ($(echo "$couche_rh" | cut -c1-16)…)"
+		return 1
+	fi
+	_t0="$(date +%s)"
+	if ! "$COUCHE_VERITYSETUP" verify "$couche_data" "$couche_hash" "$couche_rh" > "$SOCLE/manifeste/$1.verify.log" 2>&1; then
+		couche_raison="image modifiée : au moins un bloc ne correspond pas à l'empreinte racine signée ($(echo "$couche_rh" | cut -c1-16)…)"
+		return 1
+	fi
+	couche_verif_s=$(( $(date +%s) - _t0 ))
+	couche_ouvrir "$1" "$2" || return 1
+	return 0
+}
+
+couche_pile()
+{
+	# $1 = produit, $2 = essai | actif. Ouvre l'image de l'appli. Avec « essai », la version à l'essai (s'il lui reste
+	# un essai) remplace la version en service, et l'essai est décompté.
+	# Succès : pile_appli_version / _rh / _data / _hash / _verif_s / _origine, image ouverte.
+	# Échec (retour 1) : pile_version (version refusée), couche_raison ; pile_essai = 1 si c'était celle à l'essai.
+	pile_essai="" pile_version="$(couche_actif appli)" _ori=actif
+	if [ "$2" = essai ] && couche_essai_lire appli && [ "$essai_version" != "$pile_version" ]; then
+		if [ "$essai_restants" -gt 0 ] && [ "$(couche_val "$COUCHE_ESP/socle/couches/appli/essai" REPORT)" = 1 ]; then
+			couche_essai_ecrire appli "$essai_version" "$essai_restants"
+			echo "appli_essai_reporte=$essai_version" >> "$SOCLE/etat-couches"
+			socle_dire "appli : essai de $1 $essai_version reporté (redémarrage « nettoyage »), version en service ${pile_version:-?}"
+		elif [ "$essai_restants" -gt 0 ]; then
+			if couche_essai_ecrire appli "$essai_version" $((essai_restants - 1)); then
+				pile_version="$essai_version"
+				_ori=essai
+				pile_essai=1
+			else
+				# sans décompte, une version qui ne démarre pas serait relancée sans fin
+				couche_refus_noter appli "$1" "$essai_version" "essai impossible à décompter (partition de démarrage pleine ou en lecture seule)"
+				socle_log "appli : $1 $essai_version non essayée, essai impossible à décompter ; version en service ${pile_version:-?}"
+			fi
+		else
+			socle_log "appli : $1 $essai_version a épuisé ses essais, retour à la version ${pile_version:-?}"
+		fi
+	fi
+	if [ -z "$pile_version" ]; then
+		couche_raison="aucune version en service (socle/couches/appli/actif absent ou illisible)"
+		pile_version="?"
+		return 1
+	fi
+	couche_verifier appli "$1" "$pile_version" || return 1
+	pile_appli_version="$pile_version" pile_appli_rh="$couche_rh" pile_appli_data="$couche_data"
+	pile_appli_hash="$couche_hash" pile_appli_verif_s="$couche_verif_s" pile_appli_origine="$_ori"
+	return 0
+}
+
+couche_verrouiller()
+{
+	# Noyau verrouillé en mode intégrité (kernel_lockdown(7) : ni module non signé, ni /dev/mem, ni kexec non signé) une fois l'appli
+	# choisie. Une appli qui livre ses modules noyau (lignes NOYAU du manifeste signé) ne peut pas l'être : ses modules
+	# ne sont pas signés par la clé du noyau ; ils viennent d'une image vérifiée. Socle seul : verrouillé.
+	# Ne se relâche qu'au redémarrage. Résultat dans l'état du démarrage.
+	_l="${COUCHE_LOCKDOWN:-/sys/kernel/security/lockdown}"
+	if [ -n "${SOCLE_SUITE:-}" ]; then
+		# noyau gardé : son verrou aussi. Rien n'est verrouillé avant la bascule (la machine en service tourne encore) ;
+		# « socle » a exigé la même liste de modules des deux côtés.
+		_vm=0 _vk=0
+		! grep -q '^NOYAU=' "$SOCLE/manifeste/appli" 2>/dev/null || _vm=1
+		! grep -Eq '\[(integrity|confidentiality)\]' "$_l" 2>/dev/null || _vk=1
+		[ "$_vm$_vk" != 11 ] || panic "socle : noyau verrouillé, modules de l'appli impossibles à charger"
+		if [ "$_vm" = 1 ]; then echo "verrouillage=modules"
+		elif [ "$_vk" = 1 ]; then echo "verrouillage=integrity"
+		else echo "verrouillage=non"; fi >> "$SOCLE/etat-couches"
+		return 0
+	fi
+	if [ -n "${couches_bas:-}" ] && grep -q '^NOYAU=' "$SOCLE/manifeste/appli" 2>/dev/null; then
+		echo "verrouillage=modules" >> "$SOCLE/etat-couches"
+		return 0
+	fi
+	[ -e "$_l" ] || mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
+	if echo integrity 2>/dev/null > "$_l" || grep -Eq '\[(integrity|confidentiality)\]' "$_l" 2>/dev/null; then
+		echo "verrouillage=integrity" >> "$SOCLE/etat-couches"
+	else
+		socle_log "noyau non verrouillé ($_l)"
+		echo "verrouillage=non" >> "$SOCLE/etat-couches"
+	fi
+	return 0
+}
+
+couche_charger()
+{
+	# $1 = produit. Image à l'essai, à défaut image en service. Retour 0 = image de l'appli ouverte.
+	# Retour 1 = aucune image acceptable (l'appelant revient au socle précédent s'il est à l'essai, sinon démarre le
+	# socle seul). Chaque refus est écrit en console, sur l'ESP et dans l'état du démarrage.
+	if couche_pile "$1" essai; then
+		return 0
+	fi
+	socle_log "IMAGE DE L'APPLI REFUSÉE ($1 $pile_version) : $couche_raison"
+	couche_refus_noter appli "$1" "$pile_version" "$couche_raison"
+	if [ -n "$pile_essai" ]; then
+		couche_essai_ecrire appli "$pile_version" 0
+		socle_log "essai de $1 $pile_version fermé : retour à la version en service"
+		if couche_pile "$1" actif; then
+			return 0
+		fi
+		socle_log "IMAGE DE L'APPLI REFUSÉE ($1 $pile_version, en service) : $couche_raison"
+		couche_refus_noter appli "$1" "$pile_version" "$couche_raison"
+	fi
+	return 1
+}

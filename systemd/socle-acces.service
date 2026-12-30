@@ -1,0 +1,16 @@
+[Unit]
+Description=Socle immuable : accès système repris (ouvert jusqu'à désactivation)
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+After=network.target nftables.service
+RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/socle acces-demarrage
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+# Socle immuable : contrôle de santé du démarrage. boot-complete.target n'est atteint (et l'entrée d'essai validée par
+# systemd-bless-boot) que si l'appli répond ; un démarrage d'essai non sain redémarre (retour automatique).
+[Unit]
+Description=Socle immuable : contrôle de santé du démarrage
+Before=boot-complete.target
+After=network-online.target
+Wants=network-online.target
+ConditionKernelCommandLine=boot=socle
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+ExecStart=/usr/sbin/socle sain
+
+[Install]
+RequiredBy=boot-complete.target
+WantedBy=multi-user.target

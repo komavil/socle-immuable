@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Socle « OS immuable » — prépare /run/nextroot, la racine que « systemctl soft-reboot » prend à la place de l'actuelle.
+#
+# Rien n'est réécrit ici : c'est le script de démarrage (scripts/socle, scripts/socle-couches) de l'image VISÉE qui fait
+# les mêmes contrôles et le même assemblage qu'au démarrage, dans un dossier à part. Une image refusée au démarrage est
+# donc refusée ici, avec les mêmes mots, et la machine en service n'a pas bougé.
+#
+# Appelé par socle_voies.py, qui a déjà vérifié l'image dont ce fichier est lu :
+#   socle-suite SCRIPTS SUITE SUFFIXE LIGNE LIAISON
+#     SCRIPTS   dossier scripts/ d'initramfs-tools de l'image visée     SUITE    dossier de travail (/run/socle-suite-…)
+#     SUFFIXE   suffixe des noms dm-verity                              LIGNE    ligne de commande de l'UKI visée
+#     LIAISON   lignes d'état du disque de données, reprises telles quelles
+#   environnement : SOCLE_ENTREE, SOCLE_ENTREE_NOYAU, SOCLE_SUITE_CONF, SOCLE_SUITE_DONNEES
+# Retour 0 = /run/nextroot prêt. Autre = rien d'utilisable (l'appelant démonte).
+set -u
+SOCLE_SCRIPTS="$1" SOCLE="$2" SOCLE_DM="$3" SOCLE_LIGNE="$4" SOCLE_SUITE_LIAISON="$5"
+SOCLE_SUITE=1
+SOCLE_TAR="${SOCLE_TAR:-tar}"
+rootmnt="${SOCLE_RACINE:-/run/nextroot}"
+
+# fonctions d'initramfs-tools utilisées par le script de démarrage. panic : jamais de redémarrage d'ici.
+panic() { echo "$*" >&2; exit 1; }
+wait_for_udev() { udevadm settle --timeout="${1:-1}" 2>/dev/null || true; }
+
+# shellcheck disable=SC1091
+. "$SOCLE_SCRIPTS/socle"
+# la machine en service est saine : aucune entrée de démarrage n'est marquée en échec depuis elle
+socle_echec() { panic "socle : $1"; }
+socle_retour_socle() { return 1; }
+socle_log() { echo "$*"; echo "$*" >> "$SOCLE/journal-initramfs"; }
+
+mkdir -p "$SOCLE" "$rootmnt" || exit 1
+mountroot || exit 1
+! grep -q '^socle_seul=1' "$SOCLE/etat" || panic "socle : l'appli n'a pas été chargée"
+
+# Montages sous /run : systemd ne les emporte pas (switch_root lie /run sans ses sous-montages), mais il laisse en place un
+# /run déjà monté dans la nouvelle racine (systemd v257, src/shared/switch-root.c). /run/socle de la nouvelle racine EST
+# le dossier de travail d'ici, avec ses montages : il ne remplace celui en service qu'avec la racine elle-même.
+# « private » : sans lui, le démontage de l'ancien /run par systemd se propagerait à la copie.
+mkdir -p "$rootmnt/run"
+mount --bind /run "$rootmnt/run" && mount --make-private "$rootmnt/run" || panic "socle : /run non repris"
+mkdir -p "$rootmnt/run/socle"
+mount --rbind "$SOCLE" "$rootmnt/run/socle" || panic "socle : /run/socle non repris"
+mount --make-rprivate "$rootmnt" || panic "socle : montages non isolés"
+[ -x "$rootmnt/sbin/init" ] || [ -L "$rootmnt/sbin/init" ] || panic "socle : nouvelle racine sans /sbin/init"
+exit 0

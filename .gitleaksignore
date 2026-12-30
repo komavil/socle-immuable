@@ -1,0 +1,7 @@
+# --- gitleaks 8.30.1, passe du 2026-12-28 (historique complet + arbre de travail)
+# faux positif : clé privée factice (contenu « ZZZZ »/« YYYY ») du test qui vérifie que les différences de configuration masquent les secrets, aucun secret
+# Historique (commit:fichier:règle:ligne) :
+b9b2d64eca08bed81ea6519bdd3fa29d9740ba52:tests/test_config_arret_demarrage.py:private-key:300
+# Arbre de travail (fichier:règle:ligne), sous les deux formes : « gitleaks dir . » depuis l'appli et « gitleaks dir socle-immuable » depuis projets/ :
+tests/test_config_arret_demarrage.py:private-key:300
+socle-immuable/tests/test_config_arret_demarrage.py:private-key:300

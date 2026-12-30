@@ -1,0 +1,9 @@
+# Horaire réel : /run/systemd/system/socle-nettoyage.timer.d/horaire.conf (socle reglages-appliquer) ; démarré
+# seulement si le nettoyage planifié est activé dans les réglages.
+[Unit]
+Description=Socle immuable : redémarrage « nettoyage » planifié
+ConditionKernelCommandLine=boot=socle
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+AccuracySec=1min

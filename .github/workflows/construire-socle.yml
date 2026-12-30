@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Construction de l'image du socle, sans aucun secret ni droit d'écriture : appelée par « socle » (publication) et par
+# « veille-debian » (candidat). À part, parce qu'un flux appelé ne peut pas demander plus de droits que son appelant : la
+# veille, en lecture seule, ne pourrait pas appeler un flux dont un travail écrit des releases.
+name: construire-socle
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      candidat:
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  construire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - env:
+          V: ${{ inputs.version }}
+          CANDIDAT: ${{ inputs.candidat }}
+        run: |
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version x.y.z attendue"; exit 1; }
+          [ "$CANDIDAT" = true ] || grep -q "^## socle $V" CHANGELOG.md || { echo "::error::CHANGELOG.md : section « ## socle $V » absente"; exit 1; }
+          sudo install -d -m 0755 /mnt/construction
+          # conteneur Debian 13 : mêmes outils et même trousseau d'archive que sur un poste Debian ; privilégié, car la
+          # construction monte /dev, /proc et des images (machine jetable, sans secret)
+          docker run --rm --privileged -v /dev:/dev -v /mnt/construction:/var/tmp -v "$PWD:/w" -w /w \
+            -e V -e SOCLE_DEPOT="$GITHUB_REPOSITORY" -e SUDO_USER=root -e SUDO_UID="$(id -u)" -e SUDO_GID="$(id -g)" debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c bash -euc '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends mmdebstrap squashfs-tools gnupg zstd git debian-archive-keyring ca-certificates \
+              busybox python3-pytest python3-cryptography fdisk mtools dosfstools xz-utils openssl >/dev/null
+            git config --global --add safe.directory /w
+            python3 -m pytest -q -p no:cacheprovider tests
+            construction/build-socle.sh "$V" --sans-signature --out /w/dist/socle'
+          df -h /
+          # fichiers de release : moins de 2 Gio chacun
+          ! find dist/socle -type f -size +2097151k | grep . || { echo "::error::fichier de 2 Gio ou plus"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: socle-${{ inputs.version }}${{ inputs.candidat && '-candidat' || '' }}
+          path: dist/socle
+          retention-days: 7
+          compression-level: 0

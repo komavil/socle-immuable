@@ -1,0 +1,25 @@
+# Socle immuable : essai réseau de la console d'administration interrompu par un redémarrage. Tôt au démarrage
+# (avant sysinit.target) : la version d'avant l'essai est réenregistrée (nouvelle version signée) SANS être appliquée,
+# pour que l'unité de configuration de l'appli (ordonnée After=socle-console-reprise.service) démarre directement
+# dessus. Application à chaud et alerte : socle-console-suite.service, une fois l'appli lancée.
+[Unit]
+Description=Socle immuable : retour arrière d'un essai réseau interrompu par un redémarrage
+DefaultDependencies=no
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+ConditionPathExists=/var/lib/socle/donnees/socle/console-essai.json
+After=local-fs.target systemd-journald.socket
+# rejouée après un soft-reboot : sans ce conflit, l'unité resterait « active » d'une racine à l'autre
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/socle console-reprise
+TimeoutStartSec=60
+
+[Install]
+WantedBy=sysinit.target

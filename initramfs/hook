@@ -1,0 +1,27 @@
+#!/bin/sh
+# Socle « OS immuable » — hook initramfs-tools : outils et modules du script « boot=socle » (scripts/socle).
+# Installé dans /usr/share/initramfs-tools/hooks/socle-immuable par socle-integrer.sh.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+copy_exec /sbin/blkid /sbin
+copy_exec /usr/sbin/veritysetup /sbin
+copy_exec /sbin/e2fsck /sbin
+copy_exec /sbin/losetup /sbin
+copy_exec /usr/bin/tar /sbin
+# jeton de liaison du disque de données (sha256 comparé à donnees.jeton) : coreutils, sans dépendre de busybox
+copy_exec /usr/bin/sha256sum /sbin
+# image de l'appli : signature du manifeste vérifiée avant tout montage (clé publique du produit lue dans le socle
+# vérifié, jamais dans l'initramfs : ajouter un produit ne change pas l'UKI)
+copy_exec /usr/bin/gpgv /sbin
+# support d'installation : aucun volume des disques activé, réglé avant le lancement d'udev (/init lit conf/conf.d avant
+# scripts/init-top ; les règles d'udev de lvm2 et de mdadm sont dans l'initramfs)
+mkdir -p "$DESTDIR/conf/conf.d"
+cp /usr/share/initramfs-tools/conf-socle "$DESTDIR/conf/conf.d/socle"
+for m in dm_mod dm_verity squashfs overlay ext4 vfat isofs loop nls_cp437 nls_iso8859_1 nls_utf8 nls_ascii efivarfs \
+	usb_storage uas sd_mod sr_mod cdrom ahci nvme virtio_blk virtio_scsi virtio_pci vmw_pvscsi mptspi mptsas \
+	hv_storvsc hv_vmbus xhci_pci ehci_pci ohci_pci uhci_hcd; do
+	manual_add_modules "$m"
+done
+exit 0

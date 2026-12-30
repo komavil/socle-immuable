@@ -1,0 +1,19 @@
+# Socle immuable : suite d'un essai réseau de la console au démarrage, une fois l'appli lancée : retour arrière fait tôt (socle-console-reprise) appliqué par l'appli et alerté ; essai
+# appliqué par redémarrage (appli sans application à chaud) = délai de confirmation qui repart maintenant.
+[Unit]
+Description=Socle immuable : suite de l'essai réseau de la console au démarrage
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+ConditionPathExists=/var/lib/socle/donnees/socle/console-essai.json
+After=multi-user.target
+RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/socle console-suite
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=multi-user.target

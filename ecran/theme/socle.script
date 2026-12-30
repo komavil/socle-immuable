@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Écran de démarrage et d'arrêt. demarrage.png, nom.png et couleur.png viennent de l'image de l'appli ; etape-*.png du socle.
+# État reçu de « socle etapes » : « #LLCCPPP » (langue, code de l'étape, avancement sur 3 chiffres). systemd envoie aussi le nom des unités :
+# tout ce qui ne commence pas par « # » est ignoré. Aucune minuterie : la barre n'avance que sur un état reçu.
+fond.r = 0.055; fond.v = 0.086; fond.b = 0.106;
+Window.SetBackgroundTopColor(fond.r, fond.v, fond.b);
+Window.SetBackgroundBottomColor(fond.r, fond.v, fond.b);
+
+l = Window.GetWidth(); h = Window.GetHeight();
+k = 1;
+if (h >= 1536) k = 2;
+
+fun charger(nom) {
+  im = Image(nom);
+  if (im && k > 1) im = im.Scale(im.GetWidth() * k, im.GetHeight() * k);
+  return im;
+}
+
+logo.image = charger("demarrage.png");
+if (logo.image) {
+  logo.sprite = Sprite(logo.image);
+  logo.sprite.SetPosition(l - logo.image.GetWidth(), (h - logo.image.GetHeight()) / 2, 1);
+}
+nom.image = charger("nom.png");
+if (nom.image) {
+  nom.sprite = Sprite(nom.image);
+  nom.sprite.SetPosition(62 * k, h - 218 * k, 3);
+}
+rail.sprite = Sprite(charger("rail.png").Scale(l, 16 * k));
+rail.sprite.SetPosition(0, h - 16 * k, 4);
+barre.couleur = Image("couleur.png");
+if (!barre.couleur) barre.couleur = Image("couleur-defaut.png");
+barre.sprite = Sprite();
+barre.sprite.SetPosition(0, h - 16 * k, 5);
+etape.sprite = Sprite();
+etape.sprite.SetPosition(66 * k, h - 108 * k, 3);
+
+for (i = 0; i < 10; i++) chiffres["" + i] = i;
+
+fun recu(texte) {
+  s = String(texte);
+  if (s.CharAt(0) != "#") return;
+  im = charger("etape-" + s.SubString(1, 5) + ".png");
+  if (im) etape.sprite.SetImage(im);
+  n = chiffres[s.CharAt(5)] * 100 + chiffres[s.CharAt(6)] * 10 + chiffres[s.CharAt(7)];
+  large = Math.Int(l * n / 100);
+  if (large > 0) barre.sprite.SetImage(barre.couleur.Scale(large, 16 * k));
+}
+Plymouth.SetUpdateStatusFunction(recu);

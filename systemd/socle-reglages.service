@@ -1,0 +1,13 @@
+[Unit]
+Description=Socle immuable : minuteries selon les réglages (nettoyage, intégrité)
+After=local-fs.target
+Before=getty.target getty@tty1.service
+ConditionKernelCommandLine=boot=socle
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/socle reglages-appliquer
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,784 @@
+# Socle « OS immuable » — script initramfs-tools « boot=socle ».          -*- shell-script -*-
+# shellcheck shell=sh
+#
+# Chargé par l'init d'initramfs-tools quand le noyau reçoit « boot=socle » (/scripts/${BOOT}, comme boot=nfs). Le
+# noyau, cet initramfs et la ligne de commande sont réunis dans une image noyau unifiée (UKI, ukify) : la ligne de
+# commande porte l'empreinte racine dm-verity de l'image système.
+#
+# Deux images : le socle, commun à tous les produits ; l'appli (ksocle, code et paquets d'un produit). Elles sont
+# superposées AVANT le lancement de systemd (overlay lowerdir=<appli>:<socle>). L'UKI est commune : elle ne porte que
+# l'empreinte du socle. L'empreinte de l'image de l'appli est dans un manifeste signé par la clé de publication du
+# produit ; les clés publiques sont dans le socle vérifié (voir scripts/socle-couches).
+#
+# Paramètres (ligne de commande de l'UKI) :
+#   socle.roothash=<64 hex>   empreinte racine dm-verity du socle ; partitions retrouvées par leur UUID (spécification des
+#                             partitions découvrables de systemd : UUID racine = 128 premiers bits, verity = 128 derniers)
+#   socle.media=cd            image d'installation : root.raw / verity.raw et image de l'appli lus sur le CD (fichiers /socle/)
+#   socle.secours=1           (avec socle.media=cd) entrée « Dépanner une machine installée » du support d'installation : système lu
+#                             sur le support, configuration et données d'une machine choisie à l'écran ; rien n'est ouvert avant
+#   socle.installateur=1      (avec socle.media=cd) entrée « Installer » : aucun volume des disques n'est activé (conf-socle)
+#   socle.ram=50%             taille de la couche d'écriture en RAM
+#
+# L'étiquette des partitions de configuration et de données (<LABEL>-CONF, <LABEL>-DATA) est lue dans app.conf
+# (SOCLE_LABEL), donc dans l'image de l'appli vérifiée ; elle n'est plus sur la ligne de commande.
+#
+# Étapes :
+#   0. (entre 2 et 3) image de l'appli : manifeste signé, compatibilité, image entière relue, dm-verity ;
+#      refus = message en console, retour à la version précédente de l'appli (ou au socle précédent si c'est le
+#      socle qui est à l'essai), à défaut démarrage du socle seul, sans appli ;
+#   1. vérification complète de l'image système (veritysetup verify : chaque bloc contre l'arbre d'empreintes) ;
+#      en échec : l'entrée de démarrage est marquée « en échec » (compteur d'essais à 0, Automatic Boot Assessment)
+#      et la machine redémarre — systemd-boot prend alors l'autre emplacement ;
+#   2. ouverture dm-verity (--restart-on-corruption : un bloc altéré après le démarrage provoque un redémarrage) ;
+#   3. racine = overlay (image en lecture seule + couche d'écriture tmpfs, perdue à l'arrêt) ;
+#   4. ESP montée sur /efi (noexec), partition de configuration sur /run/socle/conf (lecture seule), disque de
+#      données vérifié (e2fsck -p) puis monté sur /var/lib/socle/donnees (noexec,nosuid,nodev), répertoires d'état
+#      de l'appli (SOCLE_PERSISTE de /usr/lib/socle-immuable/app.conf) montés par bind depuis le disque de données.
+
+# Deux autres appelants que le démarrage ordinaire :
+#   - noyau relancé par kexec (« socle voie-executer », bin/socle_voies.py) : la ligne de commande porte en plus
+#     « socle.voie=kexec socle.entree=<fichier de l'UKI> ». Le chargeur n'a pas tourné : ses variables EFI décrivent
+#     l'entrée du démarrage PRÉCÉDENT, on ne s'y fie donc pas pour marquer une entrée en échec ;
+#   - préparation d'un redémarrage du système sans relancer le noyau (bin/socle-suite, SOCLE_SUITE=1) : mêmes
+#     contrôles, même assemblage, mais depuis la machine en service, dans un autre dossier (SOCLE), sous d'autres noms
+#     de périphériques (SOCLE_DM), avec la ligne de commande de l'UKI visée (SOCLE_LIGNE) ; ni e2fsck ni nouveau montage
+#     des disques déjà montés. SOCLE_SUITE_NIVEAU : contrat avec socle-suite, à augmenter s'il change.
+# shellcheck disable=SC2034
+SOCLE_SUITE_NIVEAU=1
+SOCLE="${SOCLE:-/run/socle}"
+SOCLE_DM="${SOCLE_DM:-}"
+SOCLE_SUITE="${SOCLE_SUITE:-}"
+SOCLE_TAR="${SOCLE_TAR:-/sbin/tar}"
+ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+EFIG=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+
+socle_param()
+{
+	for x in $(cat "${SOCLE_LIGNE:-/proc/cmdline}"); do
+		case "$x" in
+		"$1="*) echo "${x#*=}"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+socle_log()
+{
+	# rien à l'écran quand tout va bien ; port série s'il existe (console d'un hyperviseur redirigée vers un fichier)
+	{ echo "socle : $*" > /dev/ttyS0; } 2>/dev/null
+	echo "$*" >> "$SOCLE/journal-initramfs"
+}
+
+socle_dire()
+{
+	# ce que la personne devant la machine doit lire : panne, retour à l'autre emplacement, démarrage sans l'appli
+	echo "socle : $*" > /dev/console 2>/dev/null || echo "socle : $*"
+	socle_log "$*"
+}
+
+socle_uuid()
+{
+	# 32 caractères hexadécimaux → UUID 8-4-4-4-12
+	echo "$1" | sed -e 's/^\(........\)\(....\)\(....\)\(....\)\(............\)$/\1-\2-\3-\4-\5/'
+}
+
+socle_disque_de()
+{
+	# $1 = /dev/<partition> → nom du disque (sda, nvme0n1)
+	_p="${1##*/}"
+	basename "$(readlink -f "/sys/class/block/$_p/..")"
+}
+
+socle_disque_demarrage()
+{
+	# disque de l'ESP d'où systemd-boot a chargé l'UKI (variable EFI LoaderDevicePartUUID), ou rien
+	_v=/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+	[ -r "$_v" ] || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+	[ -r "$_v" ] || return 0
+	_u="$(tail -c +5 "$_v" | tr -d '\000' | tr 'A-F' 'a-f')"
+	[ -n "$_u" ] || return 0
+	_e="$(blkid -c /dev/null -t PARTUUID="$_u" -o device 2>/dev/null | head -n 1)"
+	[ -n "$_e" ] && socle_disque_de "$_e"
+	return 0
+}
+
+socle_partitions()
+{
+	# $1 = disque → /dev/<partition> de chaque partition
+	for _d in /sys/class/block/"$1"/*/partition; do
+		[ -r "$_d" ] || continue
+		_p="${_d%/partition}"
+		echo "/dev/${_p##*/}"
+	done
+}
+
+socle_par_etiquette()
+{
+	# $1 = étiquette de système de fichiers, $2 = disque préféré, $3 = « autre » (préférer les autres disques)
+	_pref="" _autres=""
+	for _dev in $(blkid -c /dev/null -t LABEL="$1" -o device 2>/dev/null); do
+		[ -b "$_dev" ] || continue
+		if [ "$(socle_disque_de "$_dev")" = "$2" ]; then _pref="$_pref $_dev"; else _autres="$_autres $_dev"; fi
+	done
+	set -- $(if [ "$3" = autre ]; then echo $_autres $_pref; else echo $_pref $_autres; fi)
+	[ -n "$1" ] && echo "$1"
+}
+
+socle_jeton_ok()
+{
+	# $1 = périphérique, $2 = SHA-256 attendu (64 hex) du jeton de liaison du disque de données (socle/liaison.jeton,
+	# écrit par « socle lier-donnees »). Montage en lecture seule sans rejeu du journal, le temps de lire le jeton :
+	# rien n'est écrit sur un disque qui n'est pas celui de la machine.
+	_m="$SOCLE/verif-donnees"
+	_r=1
+	mkdir -p "$_m"
+	mount -t ext4 -o ro,noload,noexec,nosuid,nodev "$1" "$_m" 2>/dev/null || return 1
+	_f="$_m/socle/liaison.jeton"
+	if [ ! -L "$_m/socle" ] && [ ! -L "$_f" ] && [ -f "$_f" ]; then
+		_h="$(head -c 4096 "$_f" | sha256sum | cut -c1-64)"
+		[ "${#2}" = 64 ] && [ "$_h" = "$2" ] && _r=0
+	fi
+	umount "$_m" 2>/dev/null
+	return $_r
+}
+
+socle_attendre()
+{
+	# $1 = chemin d'un périphérique ; 30 s au plus (énumération USB / SCSI)
+	_i=0
+	while [ "$_i" -lt 60 ]; do
+		[ -b "$1" ] && return 0
+		wait_for_udev 1
+		sleep 0.5
+		_i=$((_i + 1))
+	done
+	return 1
+}
+
+socle_entree_kexec()
+{
+	# noyau relancé par kexec : fichier de l'UKI (EFI/Linux) dont il vient, ou rien
+	[ "$(socle_param socle.voie)" = kexec ] || return 0
+	_k="$(socle_param socle.entree)" || return 0
+	case "$_k" in
+	*/*|*[!A-Za-z0-9._+-]*) return 0 ;;
+	*.efi) echo "$_k" ;;
+	esac
+	return 0
+}
+
+socle_entree_essai()
+{
+	# chemin sur l'ESP (/EFI/Linux/…) de l'entrée de démarrage à compteur en cours, ou rien. kexec : nom donné sur la
+	# ligne de commande ; sinon variable LoaderBootCountPath de systemd-boot.
+	if [ "$(socle_param socle.voie)" = kexec ]; then
+		_k="$(socle_entree_kexec)"
+		[ -z "$_k" ] || echo "/EFI/Linux/$_k"
+		return 0
+	fi
+	_f="/sys/firmware/efi/efivars/LoaderBootCountPath-$EFIG"
+	[ -r "$_f" ] || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+	[ -r "$_f" ] || return 0
+	tail -c +5 "$_f" | tr -d '\000' | tr '\\' '/'
+}
+
+socle_marquer_echec()
+{
+	# Entrée de démarrage en cours renommée « +0-<n> » (Automatic Boot Assessment : plus aucun essai, triée après les
+	# entrées saines). Retour 1 si impossible ou déjà marquée (aucun autre emplacement sain : pas de boucle).
+	[ -n "$esp" ] || return 1
+	mkdir -p /sys/firmware/efi/efivars
+	mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+	_v="$(socle_entree_essai)"
+	_f="/sys/firmware/efi/efivars/StubImageIdentifier-$EFIG"
+	if [ -z "$_v" ] && [ "$(socle_param socle.voie)" != kexec ] && [ -r "$_f" ]; then
+		_v="$(tail -c +5 "$_f" | tr -d '\000' | tr '\\' '/')"
+	fi
+	[ -n "$_v" ] || return 1
+	_nom="${_v##*/}"
+	_rep="${_v%/*}"
+	case "$_nom" in
+	*+0-*.efi) return 1 ;;
+	*.efi) ;;
+	*) return 1 ;;
+	esac
+	_base="${_nom%.efi}"
+	_base="${_base%%+*}"
+	mkdir -p "$SOCLE/esp-init"
+	mount -t vfat -o rw "$esp" "$SOCLE/esp-init" || return 1
+	_ok=1
+	if [ -f "$SOCLE/esp-init$_rep/$_nom" ]; then
+		mv "$SOCLE/esp-init$_rep/$_nom" "$SOCLE/esp-init$_rep/${_base}+0-1.efi" && _ok=0
+		echo "$_nom → ${_base}+0-1.efi" > "$SOCLE/esp-init/socle-echec.txt"
+	fi
+	sync
+	umount "$SOCLE/esp-init"
+	return $_ok
+}
+
+socle_echec()
+{
+	socle_dire "ÉCHEC : $1"
+	if [ "$media" = disque ] && socle_marquer_echec; then
+		socle_dire "entrée de démarrage marquée en échec ; redémarrage sur l'autre emplacement dans 10 s"
+		sleep 10
+		reboot -f
+	fi
+	panic "socle : $1 (aucun autre emplacement sain : démarrer sur le support d'installation, « Dépanner une machine installée »)"
+}
+
+socle_retour_socle()
+{
+	# Mise à jour du socle à l'essai (entrée de démarrage à compteur) : l'entrée en cours est marquée en échec pour que
+	# systemd-boot reprenne le socle précédent. Retour 0 = l'appelant redémarre. Retour 1 = ce socle n'est pas à
+	# l'essai, ou il n'existe aucune autre entrée de démarrage saine (jamais de boucle de redémarrage).
+	[ -n "$esp" ] || return 1
+	_v="$(socle_entree_essai)"
+	[ -n "$_v" ] || return 1
+	_nom="${_v##*/}"
+	_rep="${_v%/*}"
+	case "$_nom" in *+*.efi) ;; *) return 1 ;; esac
+	_base="${_nom%%+*}"
+	_autre=0
+	for _e in "$COUCHE_ESP$_rep"/*.efi; do
+		[ -f "$_e" ] || continue
+		case "${_e##*/}" in "$_base"+*|"$_base".efi|*+0-*.efi|*+0.efi|secours-*) continue ;; esac
+		_autre=1
+	done
+	[ "$_autre" = 1 ] || return 1
+	case "$_nom" in
+	*+0-*.efi|*+0.efi) ;;
+	*)
+		[ -f "$COUCHE_ESP$_rep/$_nom" ] || return 1
+		mv "$COUCHE_ESP$_rep/$_nom" "$COUCHE_ESP$_rep/${_base}+0-1.efi" || return 1
+		echo "$_nom → ${_base}+0-1.efi (appli refusée par ce socle)" > "$COUCHE_ESP/socle-echec.txt"
+		;;
+	esac
+	sync
+	return 0
+}
+
+socle_monter()
+{
+	# $1 = périphérique, $2 = où la machine en service l'a déjà monté, $3 = destination, $4 = type, $5 = options.
+	# Préparation depuis la machine en service : le montage existant est repris (même système de fichiers, mêmes
+	# options), jamais monté une seconde fois.
+	if [ -n "$SOCLE_SUITE" ]; then
+		mount --bind "$2" "$3"
+	else
+		mount -t "$4" -o "$5" "$1" "$3"
+	fi
+}
+
+socle_couches()
+{
+	# Image de l'appli : choisie, vérifiée, ouverte (scripts/socle-couches). Renseigne couches_bas (dossier monté, à
+	# mettre au-dessus du socle) ou le laisse vide (socle seul). Écrit $SOCLE/etat-couches (repris dans $SOCLE/etat).
+	couches_bas=""
+	: > "$SOCLE/etat-couches"
+	if [ -f "$SOCLE/lower/usr/lib/socle-immuable/app.conf" ]; then
+		echo "couches=1" >> "$SOCLE/etat-couches"      # image unique (socle et appli dans la même image)
+		return 0
+	fi
+	echo "couches=2" >> "$SOCLE/etat-couches"
+	echo "socle_version=$(sed -n 's/^IMAGE_VERSION=//p' "$SOCLE/lower/usr/lib/os-release" | tr -d '"')" >> "$SOCLE/etat-couches"
+	SOCLE_BAS="$SOCLE/lower"
+	COUCHE_FICHIERS=""
+	. "${SOCLE_SCRIPTS:-/scripts}/socle-couches"
+	if [ "$media" = cd ]; then
+		# support d'installation : mêmes fichiers que sur l'ESP, image de l'appli en fichier ; aucun essai possible
+		COUCHE_ESP="$SOCLE/media"
+		COUCHE_FICHIERS="$SOCLE/media/socle"
+	else
+		COUCHE_ESP="$SOCLE/esp-init"
+		mkdir -p "$COUCHE_ESP"
+		if [ -z "$esp" ] || ! socle_monter "$esp" /efi "$COUCHE_ESP" vfat rw,noexec,nosuid,nodev; then
+			socle_dire "ESP du disque système absente ou illisible (${esp:-aucune}) : démarrage du socle seul"
+			echo "socle_seul=1" >> "$SOCLE/etat-couches"
+			return 0
+		fi
+		mkdir -p "$COUCHE_ESP/socle/couches/appli"
+	fi
+	produit="$(couche_produit)"
+	_ok=0
+	if [ -z "$produit" ]; then
+		socle_dire "aucun produit installé sur cette machine (socle/produit absent) : démarrage du socle seul"
+	elif couche_charger "$produit"; then
+		_ok=1
+	elif [ "$media" = disque ] && socle_retour_socle; then
+		socle_dire "ce socle (à l'essai) n'accepte pas l'appli en service : retour au socle précédent, redémarrage dans 10 s"
+		umount "$COUCHE_ESP"
+		sleep 10
+		reboot -f
+	fi
+	[ -z "$produit" ] || echo "produit=$produit" >> "$SOCLE/etat-couches"
+	if [ "$_ok" = 1 ]; then
+		couches_bas="$SOCLE/appli"
+		socle_log "image de l'appli $produit $pile_appli_version vérifiée en $pile_appli_verif_s s (manifeste signé, empreinte racine $pile_appli_rh)"
+		{
+			echo "appli_version=$pile_appli_version"
+			echo "appli_roothash=$pile_appli_rh"
+			echo "appli_partition=$pile_appli_data"
+			echo "appli_verity=$pile_appli_hash"
+			echo "appli_origine=$pile_appli_origine"
+			echo "appli_verification_s=$pile_appli_verif_s"
+		} >> "$SOCLE/etat-couches"
+	else
+		echo "socle_seul=1" >> "$SOCLE/etat-couches"
+		socle_dire "DÉMARRAGE DU SOCLE SEUL : image de l'appli absente ou refusée. L'appli ne tourne pas ; réparer avec le support d'installation (« Dépanner » ou « Installer », qui garde les données)."
+	fi
+	[ "$media" = cd ] || umount "$COUCHE_ESP"
+}
+
+socle_sans_lien()
+{
+	# $1 = dossier de départ, $2 = chemin dessous : tout lien symbolique rencontré en route est retiré.
+	# Préparation depuis la machine en service : l'appli tourne et peut reposer un lien aussitôt. Rien n'est retiré ni
+	# écrit : un lien fait échouer la préparation.
+	_ici="$1"
+	if [ -n "$SOCLE_SUITE" ]; then
+		_o="$IFS"; IFS=/
+		# shellcheck disable=SC2086
+		set -f; set -- $2; set +f
+		IFS="$_o"
+		[ ! -L "$_ici" ] || panic "socle : lien symbolique sur le disque de données ($_ici)"
+		for _e in "$@"; do
+			[ -n "$_e" ] || continue
+			_ici="$_ici/$_e"
+			[ ! -L "$_ici" ] || panic "socle : lien symbolique sur le disque de données ($_ici)"
+		done
+		return 0
+	fi
+	[ ! -L "$_ici" ] || { rm -f "$_ici"; socle_log "disque de données : lien symbolique retiré ($_ici)"; }
+	_o="$IFS"; IFS=/
+	# shellcheck disable=SC2086
+	set -f; set -- $2; set +f
+	IFS="$_o"
+	for _e in "$@"; do
+		[ -n "$_e" ] || continue
+		_ici="$_ici/$_e"
+		[ ! -L "$_ici" ] || { rm -f "$_ici"; socle_log "disque de données : lien symbolique retiré ($_ici)"; }
+	done
+}
+
+socle_regenerer()
+{
+	# Fichiers que plusieurs paquets alimentent et que l'image de l'appli ne peut pas livrer sans masquer ceux du socle : comptes
+	# (sysusers.d de l'appli, uid / gid fixes) et cache de l'éditeur de liens. Écrits dans la couche en RAM, avant
+	# le lancement de systemd.
+	_t0="$(date +%s)"
+	mount -t proc proc "${rootmnt}/proc" 2>/dev/null
+	mount --bind /dev "${rootmnt}/dev" 2>/dev/null
+	if ! chroot "${rootmnt}" /usr/bin/systemd-sysusers > "$SOCLE/sysusers.log" 2>&1; then
+		socle_log "comptes de l'appli non créés (systemd-sysusers) : voir /run/socle/sysusers.log"
+	fi
+	if ! chroot "${rootmnt}" /sbin/ldconfig > "$SOCLE/ldconfig.log" 2>&1; then
+		socle_log "cache des bibliothèques non refait (ldconfig) : voir /run/socle/ldconfig.log"
+	fi
+	umount "${rootmnt}/dev" 2>/dev/null
+	umount "${rootmnt}/proc" 2>/dev/null
+	echo "regeneration_s=$(( $(date +%s) - _t0 ))" >> "$SOCLE/etat-couches"
+}
+
+socle_choisir_donnees()
+{
+	donnees="$(socle_par_etiquette "$label-DATA" "$disque" "$pref")" || donnees=""
+	# disque de données lié à la machine : UUID relevé au premier démarrage et empreinte d'un jeton aléatoire écrit sur
+	# le disque de données, gardés sur la partition de configuration. Seul le disque qui porte l'UUID, l'étiquette ET
+	# le jeton est monté : un autre disque étiqueté $label-DATA (disque de VM rattaché, par exemple) est ignoré, même
+	# s'il a recopié l'UUID (valeur affichée ; le jeton ne l'est jamais). Sans donnees.jeton (machine liée par un socle
+	# plus ancien) : UUID seul, le jeton est posé par « socle lier-donnees » à ce démarrage.
+	# Dépannage depuis le support d'installation : même règle, avec la liaison de la partition de configuration de la machine (revue Y2-1 :
+	# l'étiquette seule laissait monter en écriture le premier volume étiqueté venu).
+	lie=""
+	jeton=""
+	[ ! -r "$SOCLE/conf/donnees.uuid" ] || lie="$(tr -dc '0-9a-fA-F-' < "$SOCLE/conf/donnees.uuid")"
+	if [ -n "$lie" ] && [ -e "$SOCLE/conf/donnees.jeton" ]; then
+		jeton="$(tr -dc '0-9a-f' < "$SOCLE/conf/donnees.jeton" | cut -c1-64)"
+		[ "${#jeton}" = 64 ] || jeton=invalide     # fichier présent mais illisible : aucun disque accepté
+	fi
+	# nombre de disques qui pouvaient être pris pour le disque de données à ce démarrage : plus d'un sans jeton pour
+	# les départager = « socle lier-donnees » refuse de sceller la liaison (revue Y2-4)
+	candidats=0
+	if [ -n "$lie" ]; then
+		donnees=""
+		for _dev in $(blkid -c /dev/null -t UUID="$lie" -o device 2>/dev/null); do
+			[ -b "$_dev" ] && [ "$(blkid -c /dev/null -s LABEL -o value "$_dev" 2>/dev/null)" = "$label-DATA" ] || continue
+			if [ -n "$jeton" ] && ! socle_jeton_ok "$_dev" "$jeton"; then
+				socle_log "disque $_dev : UUID et étiquette du disque de données lié, jeton de liaison absent ou différent — ignoré"
+				echo "donnees_refuse=$_dev" >> "$SOCLE/etat"
+				continue
+			fi
+			candidats=$((candidats + 1))
+			[ -n "$donnees" ] || donnees="$_dev"
+		done
+		[ -n "$donnees" ] || socle_log "disque de données lié (UUID $lie) absent : état de l'appli en RAM"
+		echo "donnees_lie=$lie" >> "$SOCLE/etat"
+		[ -z "$jeton" ] || echo "donnees_jeton=1" >> "$SOCLE/etat"
+		if [ -z "$jeton" ] && [ "$candidats" -gt 1 ]; then
+			socle_log "$candidats disques portent l'UUID et l'étiquette du disque de données lié, sans jeton pour les départager : aucun monté"
+			donnees=""
+		fi
+	else
+		for _dev in $(blkid -c /dev/null -t LABEL="$label-DATA" -o device 2>/dev/null); do
+			[ -b "$_dev" ] && candidats=$((candidats + 1))
+		done
+		if [ "$secours" = 1 ] && [ -n "$donnees" ]; then
+			# dépannage sans liaison lisible sur la machine : rien ne dit quel disque est le sien
+			socle_log "dépannage : aucune liaison du disque de données sur la partition de configuration, disque $donnees non monté"
+			echo "donnees_refuse=$donnees" >> "$SOCLE/etat"
+			donnees=""
+		fi
+	fi
+	echo "donnees_candidats=$candidats" >> "$SOCLE/etat"
+}
+
+socle_sans_activation()
+{
+	# $1 = racine : aucun volume LVM ni RAID des disques activé d'office (lvmlocal.conf(5) l'emporte sur lvm.conf ;
+	# mdadm.conf(5), AUTO -all). multipath, swap et reprise : « multipath=off systemd.swap=0 noresume » sur la ligne de
+	# commande de l'UKI ; ZFS et DRBD : leurs services ne sont pas dans socle-installation.target
+	mkdir -p "$1/etc/lvm" "$1/etc/mdadm"
+	printf 'global {\n\tevent_activation = 0\n}\nactivation {\n\tauto_activation_volume_list = []\n}\n' > "$1/etc/lvm/lvmlocal.conf"
+	echo "AUTO -all" > "$1/etc/mdadm/mdadm.conf"
+}
+
+socle_choisir_machine()
+{
+	# Entrée « Dépanner une machine installée » : partition de configuration de la machine à démarrer (conf), ou rien.
+	# Rien n'est monté ni réparé sur un disque avant cette réponse, sans délai ni choix par défaut.
+	conf=""
+	_c="${SOCLE_CONSOLE_DEP:-/dev/console}"
+	exec 8< "$_c" || return 1
+	while :; do
+		_l=""
+		{
+			echo
+			echo "DÉPANNER UNE MACHINE INSTALLÉE / REPAIR AN INSTALLED MACHINE"
+			echo
+		} > "$_c"
+		for _dev in $(blkid -c /dev/null -t LABEL="$label-CONF" -o device 2>/dev/null); do
+			[ -b "$_dev" ] || continue
+			_l="$_l $_dev"
+			# shellcheck disable=SC2086
+			_k="$(set -- $_l; echo $#)"
+			_d="$(socle_disque_de "$_dev")"
+			_go="$(cat "/sys/class/block/$_d/size" 2>/dev/null)"
+			echo "  $_k. /dev/$_d  $(( ${_go:-0} / 2097152 )) Gio  $(cat "/sys/class/block/$_d/device/model" 2>/dev/null)" > "$_c"
+		done
+		{
+			[ -n "$_l" ] || echo "  Aucune machine trouvée sur les disques / no installed machine found"
+			echo
+			[ -z "$_l" ] || echo "  Numéro : démarrer cette machine depuis ce support, avec sa configuration et ses données (ouvertes en écriture)"
+			[ -z "$_l" ] || echo "  Number: start this machine from this media, with its configuration and data (opened for writing)"
+			echo "  0 : console de dépannage, aucun disque ouvert / repair console, no disk opened"
+			echo "  r : redémarrer / restart. Réécrire le système sans perdre les données : « Installer » / to rewrite the system and keep the data: Install"
+			printf '> '
+		} > "$_c"
+		read -r _r <&8 || { sleep 5; continue; }
+		case "$_r" in
+		0) break ;;
+		r|R) reboot -f ;;
+		""|*[!0-9]*) ;;
+		*)
+			_k=0
+			for _dev in $_l; do
+				_k=$((_k + 1))
+				[ "$_k" != "$_r" ] || conf="$_dev"
+			done
+			[ -z "$conf" ] || break ;;
+		esac
+		echo "  ?" > "$_c"
+	done
+	exec 8<&-
+	return 0
+}
+
+mount_top()
+{
+	local_top
+}
+
+mount_premount()
+{
+	local_premount
+}
+
+mount_bottom()
+{
+	local_bottom
+}
+
+mountroot()
+{
+	mkdir -p "$SOCLE"
+	label=""
+	media=disque
+	[ "$(socle_param socle.media)" = cd ] && media=cd
+	secours=0
+	[ "$(socle_param socle.secours)" = 1 ] && secours=1
+	ram="$(socle_param socle.ram)" || ram="50%"
+	case "$ram" in
+	*[!0-9%kKmMgG]*|"") ram="50%" ;;
+	esac
+	rh="$(socle_param socle.roothash)" || rh=""
+	case "$rh" in
+	*[!0-9a-f]*|"") panic "socle : socle.roothash absent ou invalide" ;;
+	esac
+	[ "${#rh}" -eq 64 ] || panic "socle : socle.roothash doit faire 64 caractères hexadécimaux"
+
+	for m in dm_mod dm_verity squashfs overlay ext4 vfat isofs loop sr_mod nls_cp437 nls_iso8859_1 nls_ascii nls_utf8 efivarfs; do
+		modprobe -q "$m" 2>/dev/null || true
+	done
+
+	esp=""
+	disque=""
+	if [ "$media" = cd ]; then
+		cd=""
+		_i=0
+		while [ "$_i" -lt 60 ] && [ -z "$cd" ]; do
+			wait_for_udev 1
+			# lecteurs optiques d'abord (blkid ne rapporte pas toujours TYPE=iso9660 pour une ISO hybride GPT sur
+			# /dev/sr0), puis tout périphérique iso9660 (clé USB écrite avec l'ISO)
+			# puis tout disque : blkid saute un disque entier dès qu'il a des partitions, comme une clé USB écrite avec l'ISO
+			# (montage en lecture seule d'un autre contenu : refusé par le noyau, rien n'est écrit)
+			for _dev in /dev/sr[0-9]* $(blkid -c /dev/null -t TYPE=iso9660 -o device 2>/dev/null) \
+				$(for _b in /sys/block/*; do case "${_b##*/}" in loop*|ram*|zram*|dm-*|md*|sr*|fd*) ;; *) echo "/dev/${_b##*/}" ;; esac; done); do
+				[ -b "$_dev" ] || continue
+				mkdir -p "$SOCLE/media"
+				if mount -t iso9660 -o ro "$_dev" "$SOCLE/media" 2>/dev/null; then
+					if ls "$SOCLE/media/socle/"*.root.raw >/dev/null 2>&1; then cd="$_dev"; break; fi
+					umount "$SOCLE/media"
+				fi
+			done
+			[ -n "$cd" ] || sleep 0.5
+			_i=$((_i + 1))
+		done
+		[ -n "$cd" ] || panic "socle : support d'installation introuvable (fichier /socle/*.root.raw)"
+		set -- "$SOCLE/media/socle/"*.root.raw
+		data="$(losetup -f -r --show "$1")" || panic "socle : losetup $1"
+		set -- "$SOCLE/media/socle/"*.verity.raw
+		hash="$(losetup -f -r --show "$1")" || panic "socle : losetup $1"
+		disque="$(socle_disque_de "$cd")"
+	else
+		u1="$(socle_uuid "$(echo "$rh" | cut -c1-32)")"
+		u2="$(socle_uuid "$(echo "$rh" | cut -c33-64)")"
+		data="/dev/disk/by-partuuid/$u1"
+		hash="/dev/disk/by-partuuid/$u2"
+		socle_attendre "$data" || panic "socle : partition système $u1 introuvable"
+		socle_attendre "$hash" || panic "socle : partition verity $u2 introuvable"
+		data="$(readlink -f "$data")"
+		hash="$(readlink -f "$hash")"
+		# même image sur deux disques (clé USB et disque de la machine, même version) : mêmes UUID de
+		# partition ; on prend ceux du disque d'où le chargeur a démarré (LoaderDevicePartUUID de systemd-boot)
+		_bd="$(socle_disque_demarrage)"
+		if [ -n "$_bd" ]; then
+			for _p in $(socle_partitions "$_bd"); do
+				_u="$(blkid -c /dev/null -p -s PART_ENTRY_UUID -o value "$_p" 2>/dev/null)"
+				[ "$_u" = "$u1" ] && data="$_p"
+				[ "$_u" = "$u2" ] && hash="$_p"
+			done
+		fi
+		disque="$(socle_disque_de "$data")"
+		for _p in $(socle_partitions "$disque"); do
+			if [ "$(blkid -c /dev/null -p -s PART_ENTRY_TYPE -o value "$_p" 2>/dev/null)" = "$ESP_TYPE" ]; then esp="$_p"; break; fi
+		done
+	fi
+
+	# 1. vérification complète de l'image (chaque bloc), avant tout montage
+	t0="$(date +%s)"
+	if ! veritysetup verify "$data" "$hash" "$rh" > "$SOCLE/verify.log" 2>&1; then
+		cat "$SOCLE/verify.log" > /dev/console 2>/dev/null
+		socle_echec "image système altérée (dm-verity : empreinte racine $(echo "$rh" | cut -c1-16)… non vérifiée)"
+	fi
+	t1="$(date +%s)"
+	socle_log "image système vérifiée en $((t1 - t0)) s (empreinte racine $rh)"
+
+	# 2. dm-verity : toute lecture est vérifiée ; bloc altéré après coup → redémarrage
+	veritysetup open "$data" "socle-root$SOCLE_DM" "$hash" "$rh" --restart-on-corruption ${SOCLE_SUITE:+--shared} || socle_echec "ouverture dm-verity impossible"
+	mkdir -p "$SOCLE/lower" "$SOCLE/rw"
+	mount -t squashfs -o ro "/dev/mapper/socle-root$SOCLE_DM" "$SOCLE/lower" || socle_echec "image système illisible"
+	[ -x "$SOCLE/lower/sbin/init" ] || [ -L "$SOCLE/lower/sbin/init" ] || socle_echec "image système sans /sbin/init"
+
+	# 0. image de l'appli (manifeste signé, compatibilité, image relue, dm-verity) ; à défaut socle seul
+	socle_couches
+
+	# 3. racine : overlay au-dessus de l'image (appli au-dessus du socle), couche d'écriture en RAM
+	mount -t tmpfs -o "size=$ram,mode=0755" tmpfs "$SOCLE/rw" || panic "socle : tmpfs impossible"
+	mkdir -p "$SOCLE/rw/upper" "$SOCLE/rw/work"
+	bas="$SOCLE/lower"
+	[ -z "$couches_bas" ] || bas="$couches_bas:$SOCLE/lower"
+	# index=on + nfs_export=on : NFS 4 exporte depuis une racine overlay (pseudo-racine « / ») ; refusé par le noyau
+	# avec certaines piles de couches : second essai sans ces deux options, noté dans l'état
+	if mount -t overlay -o "noatime,lowerdir=$bas,upperdir=$SOCLE/rw/upper,workdir=$SOCLE/rw/work,redirect_dir=off,metacopy=off,index=on,nfs_export=on,xino=off" \
+		overlay "${rootmnt?}" 2> "$SOCLE/overlay.log"; then
+		# le noyau peut accepter le montage et retirer ces options sans le dire (deux squashfs, sans UUID) : on note ce
+		# qui est appliqué, pas ce qui est demandé
+		if grep -q "^overlay ${rootmnt} .*nfs_export=on" /proc/mounts; then
+			echo "overlay_nfs_export=1" >> "$SOCLE/etat-couches"
+		else
+			echo "overlay_nfs_export=0" >> "$SOCLE/etat-couches"
+		fi
+	else
+		socle_log "overlay : index=on,nfs_export=on refusés ($(head -c 200 "$SOCLE/overlay.log")), montage sans export NFS de la racine"
+		mount -t overlay -o "noatime,lowerdir=$bas,upperdir=$SOCLE/rw/upper,workdir=$SOCLE/rw/work,redirect_dir=off,metacopy=off,xino=off" \
+			overlay "${rootmnt?}" || panic "socle : montage overlay de la racine impossible"
+		echo "overlay_nfs_export=0" >> "$SOCLE/etat-couches"
+	fi
+	! grep -q '^couches=2' "$SOCLE/etat-couches" || couche_verrouiller
+	if [ -n "$couches_bas" ]; then
+		socle_regenerer
+	elif grep -q '^socle_seul=1' "$SOCLE/etat-couches"; then
+		mkdir -p "${rootmnt}/etc/issue.d"
+		{
+			echo
+			echo "SOCLE SEUL - image de l'appli absente ou refusee / BASE ONLY - application image missing or refused"
+			sed -n 's/^[a-z]*_refus=/  /p' "$SOCLE/etat-couches"
+			echo
+		} > "${rootmnt}/etc/issue.d/zz-socle-seul.issue"
+	fi
+	[ -r "${rootmnt}/usr/lib/socle-immuable/app.conf" ] \
+		&& label="$(sed -n 's/^SOCLE_LABEL=//p' "${rootmnt}/usr/lib/socle-immuable/app.conf" | tr -d '"' | head -n 1)"
+	case "$label" in
+	*[!A-Z0-9]*) socle_dire "app.conf : SOCLE_LABEL invalide (« $label ») : ni configuration ni données montées"; label="" ;;
+	esac
+
+	{
+		echo "media=$media"
+		echo "disque=$disque"
+		echo "roothash=$rh"
+		echo "partition_systeme=$data"
+		echo "partition_verity=$hash"
+		echo "esp=$esp"
+		echo "secours=$secours"
+		echo "verification_s=$((t1 - t0))"
+		echo "dm_systeme=socle-root$SOCLE_DM"
+		echo "dm_appli=socle-appli$SOCLE_DM"
+		# voie prise pour arriver ici, entrée (UKI) de l'image système, entrée dont vient le noyau qui tourne
+		if [ -n "$SOCLE_SUITE" ]; then
+			echo "voie=soft-reboot"
+			echo "suite=${SOCLE##*/}"
+			echo "entree=${SOCLE_ENTREE:-}"
+			echo "entree_noyau=${SOCLE_ENTREE_NOYAU:-}"
+		elif [ "$(socle_param socle.voie)" = kexec ]; then
+			echo "voie=kexec"
+			echo "entree=$(socle_entree_kexec)"
+		else
+			echo "voie=complet"
+		fi
+		cat "$SOCLE/etat-couches"
+	} > "$SOCLE/etat"
+
+	if [ "$media" = cd ] && [ "$secours" != 1 ]; then
+		socle_sans_activation "${rootmnt}"
+		return 0
+	fi
+
+	# 4. ESP, configuration, données
+	mkdir -p "${rootmnt}/efi"
+	if [ "$media" = cd ]; then
+		# le support tient lieu d'ESP : empreintes signées, UKI et manifeste de l'appli aux mêmes chemins (/socle/…)
+		mount --bind "$SOCLE/media" "${rootmnt}/efi" || socle_log "support non monté sur /efi"
+	elif [ -n "$esp" ]; then
+		socle_monter "$esp" /efi "${rootmnt}/efi" vfat rw,noexec,nosuid,nodev,umask=0077 || socle_log "ESP non montée ($esp)"
+	fi
+	if [ -z "$label" ]; then
+		# socle seul : ni configuration ni données (elles appartiennent à un produit, qui n'est pas chargé)
+		echo "conf=" >> "$SOCLE/etat"
+		echo "donnees=" >> "$SOCLE/etat"
+		return 0
+	fi
+	pref=""
+	if [ "$secours" = 1 ]; then
+		pref=autre
+		socle_choisir_machine
+		if [ -z "$conf" ]; then
+			socle_log "dépannage : aucun disque ouvert"
+			socle_sans_activation "${rootmnt}"
+			echo "conf=" >> "$SOCLE/etat"
+			echo "donnees=" >> "$SOCLE/etat"
+			return 0
+		fi
+	fi
+	mkdir -p "$SOCLE/conf"
+	if [ -n "$SOCLE_SUITE" ]; then
+		conf="${SOCLE_SUITE_CONF:-}"
+		[ -z "$conf" ] || mount --bind /run/socle/conf "$SOCLE/conf" || panic "socle : configuration non reprise"
+	elif [ "$secours" != 1 ]; then
+		conf="$(socle_par_etiquette "$label-CONF" "$disque" "$pref")" || conf=""
+	fi
+	if [ -n "$SOCLE_SUITE" ]; then
+		:
+	elif [ -n "$conf" ]; then
+		e2fsck -p "$conf" > "$SOCLE/fsck-conf.log" 2>&1
+		mount -t ext4 -o ro,noexec,nosuid,nodev,noatime "$conf" "$SOCLE/conf" || { socle_log "configuration non montée ($conf)"; conf=""; }
+	else
+		socle_log "aucune partition $label-CONF"
+	fi
+	echo "conf=$conf" >> "$SOCLE/etat"
+
+	if [ -n "$SOCLE_SUITE" ]; then
+		# disque de données déjà choisi, lié et vérifié au démarrage de cette machine : le même, sans le rechercher
+		donnees="${SOCLE_SUITE_DONNEES:-}"
+	else
+		socle_choisir_donnees
+	fi
+	D="${rootmnt}/var/lib/socle/donnees"
+	mkdir -p "$D"
+	if [ -n "$SOCLE_SUITE" ]; then
+		[ -z "$donnees" ] || mount --bind /var/lib/socle/donnees "$D" || panic "socle : disque de données non repris"
+		cat "${SOCLE_SUITE_LIAISON:-/dev/null}" >> "$SOCLE/etat"
+	elif [ -n "$donnees" ]; then
+		e2fsck -p "$donnees" > "$SOCLE/fsck-donnees.log" 2>&1
+		rc=$?
+		echo "fsck_donnees=$rc" >> "$SOCLE/etat"
+		if [ "$rc" -ge 4 ]; then
+			socle_log "disque de données en erreur (e2fsck $rc) : non monté"
+			donnees=""
+		elif ! mount -t ext4 -o rw,noexec,nosuid,nodev,noatime "$donnees" "$D"; then
+			socle_log "disque de données non monté ($donnees)"
+			donnees=""
+		fi
+	else
+		socle_log "aucun disque $label-DATA : état de l'appli en RAM (perdu à l'arrêt)"
+	fi
+	echo "donnees=$donnees" >> "$SOCLE/etat"
+
+	SOCLE_PERSISTE=""
+	SOCLE_FICHIERS=""
+	[ -r "${rootmnt}/usr/lib/socle-immuable/app.conf" ] && . "${rootmnt}/usr/lib/socle-immuable/app.conf"
+	if [ -n "$donnees" ]; then
+		for d in $SOCLE_PERSISTE; do
+			case "$d" in /*) ;; *) continue ;; esac
+			src="$D/persiste$d"
+			# jamais à travers un lien : l'initramfs écrirait hors du disque de données (une unité du socle, par exemple)
+			socle_sans_lien "$D/persiste" "$d/.socle-init"
+			if [ -n "$SOCLE_SUITE" ]; then
+				# jamais d'initialisation ici : root écrirait dans un dossier que le service de l'appli tient encore
+				[ -f "$src/.socle-init" ] || panic "socle : $d pas encore sur le disque de données"
+			elif [ ! -e "$src/.socle-init" ]; then
+				# premier démarrage : contenu initial de l'image recopié sur le disque de données (sans écraser ce
+				# que l'installateur y a déposé, par exemple le fichier de configuration d'installation)
+				# GNU tar (pas le cp de busybox) : sous-dossiers, propriétaires et droits du dossier lui-même
+				# gardés ; --skip-old-files : rien de déjà présent n'est écrasé
+				mkdir -p "$src"
+				if [ -d "${rootmnt}$d" ]; then
+					"$SOCLE_TAR" -C "${rootmnt}$d" -cf - . | "$SOCLE_TAR" -C "$src" -xpf - --skip-old-files
+					chown "$(stat -c %u:%g "${rootmnt}$d")" "$src"
+					chmod "$(stat -c %a "${rootmnt}$d")" "$src"
+				fi
+				: > "$src/.socle-init"
+			fi
+			mkdir -p "${rootmnt}$d"
+			mount --bind "$src" "${rootmnt}$d" && mount -o remount,bind,noexec,nosuid,nodev "${rootmnt}$d" \
+				|| [ -z "$SOCLE_SUITE" ] || panic "socle : $d non repris du disque de données"
+		done
+		for f in $SOCLE_FICHIERS; do
+			case "$f" in /*) ;; *) continue ;; esac
+			socle_sans_lien "$D/fichiers" "$f"
+			[ -f "$D/fichiers$f" ] || continue
+			mkdir -p "${rootmnt}${f%/*}"
+			cp -a "$D/fichiers$f" "${rootmnt}$f"
+		done
+	fi
+}

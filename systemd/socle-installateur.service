@@ -1,0 +1,21 @@
+# Socle immuable : installateur en console du support d'installation (ISO), sur tty1.
+# Jamais activé dans l'image : tiré par socle-installation.target, cible de l'UKI d'installation seulement.
+# Activé dans multi-user.target, son Conflicts= arrêtait getty@tty1 à chaque démarrage (le conflit s'applique au niveau des tâches, même quand la condition échoue) : plus de console.
+[Unit]
+Description=Socle immuable : installation sur disque
+ConditionKernelCommandLine=socle.installateur=1
+After=systemd-udev-settle.service local-fs.target
+Conflicts=getty@tty1.service
+Before=getty.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/socle-immuable/socle-installateur
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Restart=no
+

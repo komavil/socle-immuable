@@ -1,0 +1,13 @@
+[Unit]
+Description=Socle immuable : étapes de l'arrêt envoyées à l'écran
+DefaultDependencies=no
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+After=plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service
+
+[Service]
+Type=simple
+ExecStart=-/usr/sbin/socle etapes --arret
+
+[Install]
+WantedBy=poweroff.target reboot.target halt.target kexec.target

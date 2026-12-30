@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Construction de l'image du socle, en deux travaux séparés :
+#   construire  sans aucun secret : image, UKI, SHA256SUMS non signé, liste des paquets → artefact ;
+#   signer      dans l'environnement protégé « publication » (relecteur obligatoire : GitHub attend l'approbation avant
+#               de donner les secrets au travail) : signe SHA256SUMS, contrôle avec la clé publique du dépôt, prépare une
+#               release en BROUILLON. La publication du brouillon reste un geste humain, après les essais au banc.
+# Candidat de la veille (candidat: true) : premier travail seulement.
+# Limites GitHub (documentation officielle, décembre 2026) : 14 Go de disque sur ubuntu-24.04, 6 h par travail,
+# fichiers de release < 2 Gio.
+name: socle
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version x.y.z (section « ## socle x.y.z » du CHANGELOG)"
+        required: true
+        type: string
+      candidat:
+        description: "Candidat : ni signature ni release"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  construire:
+    uses: ./.github/workflows/construire-socle.yml
+    with:
+      version: ${{ inputs.version }}
+      candidat: ${{ inputs.candidat }}
+  signer:
+    needs: construire
+    if: ${{ !inputs.candidat }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: publication
+    permissions:
+      contents: write          # release en brouillon
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: socle-${{ inputs.version }}
+          path: dist
+      - env:
+          CLE: ${{ secrets.SOCLE_CLE_PRIVEE }}
+          PHRASE: ${{ secrets.SOCLE_CLE_PHRASE }}
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ inputs.version }}
+        run: |
+          (cd dist && sha256sum --quiet -c SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/trousseau"
+          install -d -m 0700 "$GNUPGHOME"
+          printf '%s' "$CLE" | gpg --batch --import
+          printf '%s' "$PHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --output dist/SHA256SUMS.gpg dist/SHA256SUMS
+          gpgconf --kill all; rm -rf "$GNUPGHOME"
+          gpgv --keyring "$PWD/cles/socle.gpg" dist/SHA256SUMS.gpg dist/SHA256SUMS
+          (cd dist && tar -cf "entetes-noyau-$V.tar" "entetes-noyau-$V" && rm -rf "entetes-noyau-$V")
+          gh release create "v$V" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "socle $V" --notes "Socle $V, en brouillon : à publier après les essais au banc." dist/*

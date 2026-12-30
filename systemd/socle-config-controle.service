@@ -1,0 +1,15 @@
+# Socle immuable : réglages en service comparés à la dernière version signée, une fois l'appli lancée puis toutes les 5 min. Rien n'est
+# enregistré ni corrigé : une différence lève une alerte qui nomme chaque réglage.
+[Unit]
+Description=Socle immuable : réglages en service comparés à la configuration signée
+ConditionKernelCommandLine=boot=socle
+ConditionKernelCommandLine=!socle.installateur=1
+ConditionKernelCommandLine=!socle.secours=1
+After=multi-user.target
+RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/sbin/socle config-verifier
+TimeoutStartSec=5min
