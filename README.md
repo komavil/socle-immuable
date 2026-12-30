@@ -1,4 +1,4 @@
-# socle-immuable — système immuable commun des appliances (Debian 13)
+# socle-immuable-debian — système immuable commun des appliances (Debian 13)
 
 Composant partagé par les appliances (kstore d'abord, puis kastel, kassette, kbmc, kigrate, plugin vCenter) : l'image
 système est en lecture seule, signée et vérifiée à chaque démarrage ; tout ce qui s'écrit dans le système pendant
@@ -554,7 +554,7 @@ réussis. Tailles : mise à jour du socle 389 Mo (toutes les applis), de kyslog 
 | Image | Contenu | Signée par | Version |
 |---|---|---|---|
 | **Socle** | Debian 13, noyau, initramfs / UKI, systemd, Python et ses paquets communs, démarrage vérifié, mises à jour, accès système, écrans | clé du socle (`SHA256SUMS.gpg`) | commune à toutes les appliances |
-| **Appli** | ksocle, code de l'appli, ses paquets Debian et ses modules noyau | clé du produit (`<app>_<v>.manifeste.sig`) | celle de l'appli ; ksocle y est figé, publié et essayé avec elle |
+| **Appli** | ksocle-immuable-app (ksocle), code de l'appli, ses paquets Debian et ses modules noyau | clé du produit (`<app>_<v>.manifeste.sig`) | celle de l'appli ; ksocle y est figé, publié et essayé avec elle |
 
 Un socle avec `app.conf` dans l'image (anciennes appliances) démarre en image unique, sans changement
 (`couches=1` dans `/run/socle/etat`). Une appliance à deux images s'installe neuve : il n'y a pas de passage de
@@ -844,7 +844,7 @@ configuration, saved as a new signed version and applied; network changes are a 
 (independent systemd timer, 120 s) unless confirmed, also after a reboot; everything is audited without secrets. The data disk is bound to the machine by its filesystem UUID and by a random token stored on the data disk (only its SHA-256 is kept on the configuration partition, checked by the initramfs); uploaded update files are verified from a root-only copy on the data disk instead of RAM; the configuration signing key is never created by a read, a failed configuration save raises an alert, and an optional app hook rewrites and re-signs old history versions. Secure Boot is not enabled (it would need a manual key enrolment on every
 machine); see "Secure Boot" above. Adoption: copy this folder, write `app.conf`, call `integrer.sh`, then
 `construire.sh artefacts`, sign `SHA256SUMS`, `construire.sh disques`. Two-image appliances (built and tried on a test bench, not published yet): one base image shared by
-every product (Debian, kernel, systemd, verified boot, updates) and one product image (ksocle library, product code and
+every product (Debian, kernel, systemd, verified boot, updates) and one product image (ksocle-immuable-app library, product code and
 packages), each signed by its own key, verified and stacked by the initramfs, updated and rolled back separately; the
 product image declares the base versions (and exact kernels) it accepts, and a signed list of validated pairs drives the
 update path, one image and one reboot at a time.

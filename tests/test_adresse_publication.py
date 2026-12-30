@@ -8,6 +8,8 @@ from pathlib import Path
 ICI = Path(__file__).resolve().parents[1]
 ANCIEN = 'gregoryroche' + 'virt'
 # mentions légitimes du compte (jamais une adresse de dépôt) : relecteur GitHub, adresse d'auteur des commits
+# premiers noms des dépôts du socle et de ksocle (« ksocle-maj » est une image à part, au nom inchangé)
+ANCIENS_NOMS = re.compile(r'\bkomavil/(?:socle-immuable(?!-debian\b)|ksocle(?!-immuable-app\b|-maj\b))')
 EXCEPTIONS = {'.github/CODEOWNERS': rf'@{ANCIEN}\b'}
 
 
@@ -27,6 +29,20 @@ def test_ancienne_adresse_absente():
     assert trouves == []
 
 
+def test_anciens_noms_de_depot_absents():
+    trouves = [f'{n}: {l.strip()[:120]}' for n in fichiers() for l in (ICI / n).read_bytes().decode('utf-8', 'ignore').splitlines()
+               if ANCIENS_NOMS.search(l)]
+    assert trouves == []
+
+
+def test_reperage_des_anciens_noms():
+    o = 'komavil/'
+    for x in ('socle-immuable', 'socle-immuable/releases', 'socle-immuable.git', 'ksocle', 'ksocle/issues', 'ksocle-autre'):
+        assert ANCIENS_NOMS.search(o + x), x
+    for x in ('socle-immuable-debian', 'socle-immuable-debian/releases', 'ksocle-immuable-app', 'ksocle-maj:0.1.1'):
+        assert not ANCIENS_NOMS.search(o + x), x
+
+
 def test_adresse_inscrite_dans_limage():
     b = (ICI / 'construction/build-socle.sh').read_text(encoding='utf-8')
-    assert '"${SOCLE_DEPOT:-komavil/socle-immuable}" > "$W/socle.conf"' in b
+    assert '"${SOCLE_DEPOT:-komavil/socle-immuable-debian}" > "$W/socle.conf"' in b

@@ -1,4 +1,4 @@
-# Changelog — socle-immuable
+# Changelog — socle-immuable-debian
 
 Format : [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Le socle est copié dans chaque appli
 (`packaging/socle-immuable/`) ; une entrée « Non publié » est reprise à la prochaine construction de chaque appli.
@@ -31,7 +31,9 @@ déclarer `SOCLE_CONFIG_REELLE`, `SOCLE_CONFIG_REVENIR`, `SOCLE_CONFIG_DESTINATI
   principal relancé sans attendre pendant l'essai par une voie courte (`RestartSec=100ms` en RAM ; 10,5 s mesurées avant). Une appli qui
   démarre longtemps pour une bonne raison le signale (`SOCLE_PROGRES`) et l'attente se prolonge tant qu'elle avance.
 - Journal des versions et tests relus avant publication.
-- Publications et mises à jour : organisation GitHub `komavil` (`komavil/socle-immuable`, adresse inscrite dans l'image par défaut).
+- Publications et mises à jour : organisation GitHub `komavil` (`komavil/socle-immuable-debian`, adresse inscrite dans l'image par défaut).
+- Projet renommé `socle-immuable-debian`, et ksocle `ksocle-immuable-app` : adresses des dépôts seulement. Dossiers, unités, variables, clés et noms
+  des fichiers de mise à jour restent les mêmes.
 - **Pillow et 21 bibliothèques d'images retirés** : `python3-qrcode` refait sans cette dépendance (`construction/refaire-paquet.sh`). Une
   appli qui traite des images apporte sa propre Pillow. Niveau de compatibilité inchangé : aucune appli publiée n'accepte ce socle.
 

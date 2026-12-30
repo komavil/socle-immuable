@@ -210,7 +210,7 @@ CHROOT
 
 echo "== socle"
 printf 'SOCLE_SOCLE_VERSION=%s\nSOCLE_NIVEAU=%s\nSOCLE_COMMIT=%s\nSOCLE_DEPOT=%s\nSOCLE_CMDLINE=""\n' "$V" "$NIVEAU" "$COMMIT" \
-  "${SOCLE_DEPOT:-komavil/socle-immuable}" > "$W/socle.conf"
+  "${SOCLE_DEPOT:-komavil/socle-immuable-debian}" > "$W/socle.conf"
 # pas de « lockdown= » dans la ligne de commande commune : le noyau verrouillé refuse les modules non signés, donc ceux
 # d'une appli (ZFS, mhVTL). L'initramfs verrouille le noyau une fois l'image de l'appli connue (couche_verrouiller)
 "$ICI/integrer.sh" --socle "$R" "$W/socle.conf" "$CLES"
