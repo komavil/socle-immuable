@@ -4972,6 +4972,7 @@ def main(argv: list[str]) -> int:
                 r = config_controler(f.read(4 << 20))
         elif cmd == 'config-verifier':
             _acces().echeance()                      # même passage de 5 min : minuterie de fin perdue
+            _acces().ssh_suivre()                    # adresse d'administration changée
             r = config_verifier()
         elif cmd == 'config-ecart':
             r = config_ecart()

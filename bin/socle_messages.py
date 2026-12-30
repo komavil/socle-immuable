@@ -154,6 +154,13 @@ CATALOGUE: list[tuple[str, str]] = [
     ('{} : trop d\'échecs de confirmation, réessayer dans quelques minutes', '{}: too many failed confirmations, try again in a few minutes'),
     # ------------------------------------------------------------------ réglages, nettoyage, accès système, dépannage
     ('accès système non ouvert : {}', 'system access not opened: {}'),
+    ('adresse d\'administration inconnue, SSH non ouvert ({}) ; nouvel essai toutes les 5 minutes, la console reste ouverte',
+     'administration address unknown, SSH not opened ({}); retried every 5 minutes, the console stays open'),
+    ('SSH non ouvert : {} ; nouvel essai toutes les 5 minutes, la console reste ouverte',
+     'SSH not opened: {}; retried every 5 minutes, the console stays open'),
+    ('adresse d\'administration inconnue, SSH non ouvert ({})', 'administration address unknown, SSH not opened ({})'),
+    ('{} n\'est pas posée sur la machine', '{} is not set on the machine'),
+    ('accès SSH ouvert sur {}', 'SSH access opened on {}'),
     ('partition de configuration absente : accès système non enregistré', 'configuration partition missing: system access not saved'),
     ('empreinte du mot de passe impossible (libcrypt)', 'password hash not possible (libcrypt)'),
     ('mot de passe root : {} à {} caractères, sur une ligne', 'root password: {} to {} characters, on one line'),

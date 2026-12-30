@@ -63,7 +63,7 @@ SENSIBLES_RE = re.compile(r'^((usr/lib|etc)/(sudoers\.d|pam\.d|udev/rules\.d|ld\
 GENERATEUR_RE = re.compile(r'^(?:etc|usr/lib)/systemd/system-generators/([^/]+)$')
 UNITE_RE = re.compile(r'^(?:etc|usr/lib)/systemd/system/([^/]+?)(?:\.d/[^/]+)?$')
 INDEX_MODULES_RE = re.compile(r'^usr/lib/modules/([^/]+)/modules\.[a-z.]+$')
-CHEMIN_RE = re.compile(r'^[A-Za-z0-9._+/@:,~=%-]+$')
+CHEMIN_RE = re.compile(r'^[A-Za-z0-9._+/@:,~=%\[\]-]+$')
 REPRIS_RE = re.compile(r'^/[A-Za-z0-9._+/-]+$')
 
 
@@ -167,13 +167,18 @@ def refus_services(haut: str, bas: str) -> list[str]:
     return out
 
 
+# où une couche pose ses unités, /etc d'abord (même priorité que systemd)
+UNITES = ('etc/systemd/system', 'usr/lib/systemd/system')
+
+
 def _unite(haut: str, nom: str) -> dict[str, list[str]]:
     """Clés d'une unité de la couche (tous les mots de chaque clé), fragments compris."""
     out: dict[str, list[str]] = {}
-    d = os.path.join(haut, 'usr/lib/systemd/system')
-    fichiers = [os.path.join(d, nom)]
-    if os.path.isdir(os.path.join(d, nom + '.d')):
-        fichiers += [os.path.join(d, nom + '.d', x) for x in sorted(os.listdir(os.path.join(d, nom + '.d'))) if x.endswith('.conf')]
+    fichiers = [f for d in UNITES for f in [os.path.join(haut, d, nom)] if os.path.isfile(f)][:1]   # /etc masque /usr/lib
+    for d in UNITES:
+        dd = os.path.join(haut, d, nom + '.d')
+        if os.path.isdir(dd):
+            fichiers += [os.path.join(dd, x) for x in sorted(os.listdir(dd)) if x.endswith('.conf')]
     for f in fichiers:
         if os.path.isfile(f):
             for l in open(f, encoding='utf-8', errors='replace'):
@@ -213,10 +218,9 @@ def refus_configuration(haut: str) -> list[str]:
         out.append('app.conf : SOCLE_COMPTE_MAINTENANCE n\'existe plus (accès système : compte root)')
     out += [f'usr/share/plymouth/themes/socle/{f} absent (outils/ecran-appli.py)' for f in IMAGES_ECRAN
             if not os.path.isfile(os.path.join(haut, 'usr/share/plymouth/themes/socle', f))]
-    d = os.path.join(haut, 'usr/lib/systemd/system')
-    for u in sorted(os.listdir(d)) if os.path.isdir(d) else []:
-        if not u.endswith('.service') or not os.path.isfile(os.path.join(d, u)):
-            continue
+    unites = {u for d in UNITES if os.path.isdir(os.path.join(haut, d)) for u in os.listdir(os.path.join(haut, d))
+              if u.endswith('.service') and os.path.isfile(os.path.join(haut, d, u))}
+    for u in sorted(unites):
         c = _unite(haut, u)
         if any(x in ('socle-config', 'socle-appliquer') for x in c.get('ExecStart', [])) and 'socle-config-choix.service' not in c.get('After', []):
             out.append(f'{u} : applique la configuration sans After=socle-config-choix.service (menu de démarrage)')

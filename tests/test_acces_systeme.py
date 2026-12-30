@@ -24,7 +24,7 @@ def acces(socle, monkeypatch):  # noqa: F811
     A = socle._acces()
     A.ombre = []
     monkeypatch.setattr(A, '_ombre', lambda h: A.ombre.append(h))
-    monkeypatch.setattr(A, 'pare_feu', lambda o, r=None: A.ombre.append(('22', o, list(r or []))) or 1)
+    monkeypatch.setattr(A, 'pare_feu', lambda o, r=None, a=None: A.ombre.append(('22', o, list(r or []), *([a] if a else []))) or 1)
     monkeypatch.setattr(A, '_cle_hote', lambda: '/x/cle')
     return A
 
@@ -172,9 +172,10 @@ def test_configuration_sshd_acceptee_par_sshd(socle, monkeypatch, tmp_path):  # 
     cle = tmp_path / 'hote'
     subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(cle)], check=True)
     monkeypatch.setattr(A, '_cle_hote', lambda: str(cle))
-    A._ecrire_ssh(['192.0.2.0/24'])
-    p = subprocess.run([SSHD, '-t', '-f', f'{socle.RUN}/ssh/sshd_config'], capture_output=True, text=True)
-    assert p.returncode == 0 or 'Missing privilege separation directory' in p.stderr, p.stderr
+    for adresse in (None, '192.0.2.10', '2001:db8::10'):
+        A._ecrire_ssh(['192.0.2.0/24'], adresse)
+        p = subprocess.run([SSHD, '-t', '-f', f'{socle.RUN}/ssh/sshd_config'], capture_output=True, text=True)
+        assert p.returncode == 0 or 'Missing privilege separation directory' in p.stderr, p.stderr
 
 
 def test_cle_d_hote_creee_une_fois(socle, monkeypatch):  # noqa: F811
@@ -209,6 +210,84 @@ def test_pare_feu_dans_chaque_chaine_d_entree(socle, monkeypatch):  # noqa: F811
     assert 'ip6 saddr { 2001:db8::/64 }' in ajouts[1] and 'ip v4 entree ip saddr' in ajouts[2]
     vu.clear()
     assert A.ssh_parefeu() == 0 and not any('insert' in x for x in vu)    # accès fermé : rechargement sans port 22
+
+
+@pytest.fixture
+def une_adresse(socle, acces, monkeypatch):  # noqa: F811
+    """Appli qui sert le port 22 sur d'autres adresses ; `r['dit']` : réponse de son crochet, `r['posees']` : adresses de la machine."""
+    r = {'dit': '192.0.2.10', 'posees': ['192.0.2.10', '192.0.2.50']}
+    vrai, conf = socle.run, socle.app_conf
+
+    def run(argv, **k):
+        if argv[0] == '/x/ctl':
+            if r['dit'] is None:
+                raise socle.SocleErreur('/x/ctl : adresse inconnue')
+            return types.SimpleNamespace(stdout=r['dit'] + '\n', returncode=0)
+        if argv[:3] == ['ip', '-j', 'addr']:
+            return types.SimpleNamespace(stdout=json.dumps([{'addr_info': [{'local': x} for x in r['posees']]}]), returncode=0)
+        return vrai(argv, **k)
+    monkeypatch.setattr(socle, 'run', run)
+    monkeypatch.setattr(socle, 'app_conf', lambda *a: {**conf(*a), 'SOCLE_SSH_ADRESSE': '/x/ctl socle-ssh-adresse'})
+    acces.root_mot_de_passe(MDP, 'admin', socle.CONSOLE)
+    return r
+
+
+def _conf_ssh(s):
+    return Path(s.RUN, 'ssh/sshd_config')
+
+
+def test_ssh_sur_toutes_les_adresses_par_defaut(socle, acces):  # noqa: F811
+    acces.root_mot_de_passe(MDP, 'admin', socle.CONSOLE)
+    e = acces.ouvrir('1h', True, (), 'admin', socle.CONSOLE)
+    assert 'ListenAddress' not in _conf_ssh(socle).read_text() and e['ssh_adresse'] is None and not e['ssh_attente']
+    assert ('22', True, []) in acces.ombre and not acces.ssh_suivre()
+
+
+def test_ssh_limite_a_l_adresse_d_administration(socle, acces, une_adresse):  # noqa: F811
+    e = acces.ouvrir('1h', True, ['192.0.2.0/24'], 'admin', socle.CONSOLE)
+    assert '\nListenAddress 192.0.2.10\n' in _conf_ssh(socle).read_text() and e['ssh_adresse'] == '192.0.2.10'
+    assert ('22', True, ['192.0.2.0/24'], '192.0.2.10') in acces.ombre and not acces.ssh_suivre()
+
+
+@pytest.mark.parametrize('dit', [None, '', 'bidon', '0.0.0.0', '127.0.0.1', '192.0.2.99', '192.0.2.10 192.0.2.50'])
+def test_ssh_refuse_sans_adresse_d_administration(socle, acces, une_adresse, dit):  # noqa: F811
+    une_adresse['dit'] = dit
+    with pytest.raises(socle.SocleErreur, match='adresse d\'administration inconnue, SSH non ouvert'):
+        acces.ouvrir('1h', True, (), 'admin', socle.CONSOLE)
+    assert not acces.etat()['ouvert'] and not _conf_ssh(socle).exists() and 'systemctl restart socle-ssh.service' not in commandes(socle)
+    assert acces.ouvrir('1h', False, (), 'admin', socle.CONSOLE)['ouvert']        # la console seule n'en dépend pas
+
+
+def test_ssh_suit_l_adresse_d_administration(socle, acces, une_adresse):  # noqa: F811
+    acces.ouvrir('permanent', True, (), 'admin', socle.CONSOLE)
+    une_adresse.update(dit='192.0.2.50')
+    socle.lances.clear()
+    assert acces.ssh_suivre() and acces.etat()['ssh_adresse'] == '192.0.2.50' and 'ListenAddress 192.0.2.50\n' in _conf_ssh(socle).read_text()
+    assert 'systemctl restart socle-ssh.service' in commandes(socle) and not any('terminate-user' in x for x in commandes(socle))
+    # adresse perdue : sshd arrêté et port fermé, une seule alerte ; l'accès à la console reste
+    une_adresse.update(dit=None)
+    assert acces.ssh_suivre() and not acces.ssh_suivre() and acces.etat()['ssh_attente'] and acces.etat()['ouvert']
+    assert not _conf_ssh(socle).exists() and acces.ombre[-1] == ('22', False, []) and socle.alertes[-1][:2] == ('socle-acces-ssh', 'warning')
+    une_adresse.update(dit='192.0.2.10')
+    assert acces.ssh_suivre() and not acces.etat()['ssh_attente'] and socle.alertes[-1][:2] == ('socle-acces-ssh', 'ok')
+    # redémarrage avant que l'adresse soit connue : la console tout de suite, SSH ensuite
+    os.unlink(f'{socle.RUN}/acces.json')
+    une_adresse.update(dit=None)
+    e = acces.demarrage()
+    assert e['ouvert'] and e['ssh_attente'] and acces._garde()['permanent']
+    une_adresse.update(dit='192.0.2.10')
+    assert acces.ssh_suivre() and acces.etat()['ssh_adresse'] == '192.0.2.10'
+
+
+def test_pare_feu_limite_a_une_adresse(socle, monkeypatch):  # noqa: F811
+    A = socle._acces()
+    regles = {'nftables': [{'chain': {'family': 'inet', 'table': 'filtre', 'name': 'entree', 'type': 'filter', 'hook': 'input'}},
+                           {'chain': {'family': 'ip6', 'table': 'v6', 'name': 'entree', 'type': 'filter', 'hook': 'input'}}]}
+    vu = []
+    monkeypatch.setattr(socle, 'run', lambda a, check=True, **k: vu.append(' '.join(a)) or types.SimpleNamespace(stdout=json.dumps(regles)))
+    assert A.pare_feu(True, ['198.51.100.0/24', '2001:db8::/64'], '192.0.2.10') == 1
+    assert vu[-1].startswith('nft insert rule inet filtre entree ip saddr { 198.51.100.0/24 } ip daddr 192.0.2.10 tcp dport 22 ')
+    assert A.pare_feu(True, [], '192.0.2.10') == 1 and ' entree ip daddr 192.0.2.10 tcp dport 22 ' in vu[-1]
 
 
 def test_unites_acces():

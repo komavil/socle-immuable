@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -81,6 +82,7 @@ def ouvert_depuis_demarrage() -> bool:
 def etat() -> dict:
     g, c = _garde(), _courant()
     return {'mot_de_passe': bool(g['empreinte']), 'ouvert': c['ouvert'], 'ssh': bool(c['ouvert'] and c.get('ssh')),
+            'ssh_attente': bool(c['ouvert'] and c.get('attente')), 'ssh_adresse': c.get('adresse') if c['ouvert'] else None,
             'permanent': bool(c['ouvert'] and not c.get('fin')), 'fin': c.get('fin') if c['ouvert'] else None,
             'depuis': c.get('depuis') if c['ouvert'] else None, 'par': c.get('par') if c['ouvert'] else None,
             'reseaux': c.get('reseaux') or [] if c['ouvert'] else [], 'cles': [_decrire(x) for x in g['cles']],
@@ -205,7 +207,27 @@ def _cle_hote() -> str:
     return p
 
 
-def _ecrire_ssh(reseaux: list[str]):
+def adresse_ssh() -> str | None:
+    """None : sshd écoute sur toutes les adresses (cas courant). Une appli qui sert elle-même le port 22 sur d'autres adresses déclare
+    SOCLE_SSH_ADRESSE dans app.conf : commande qui rend l'adresse d'administration. SocleErreur si cette adresse est inconnue ou n'est pas
+    posée sur la machine : sshd ne s'ouvre alors pas."""
+    cmd = S.app_conf().get('SOCLE_SSH_ADRESSE')
+    if not cmd:
+        return None
+    try:
+        dit = S.run(shlex.split(cmd), timeout=20).stdout.strip()
+        a = ipaddress.ip_address(dit)
+        if a.is_unspecified or a.is_loopback or a.is_multicast or a.is_link_local:
+            raise ValueError(dit)
+        posees = {i.get('local') for x in json.loads(S.run(['ip', '-j', 'addr', 'show'], timeout=10).stdout or '[]') for i in x.get('addr_info') or []}
+        if str(a) not in posees:
+            raise ValueError(f'{a} n\'est pas posée sur la machine')
+    except Exception as x:
+        raise S.SocleErreur(f'adresse d\'administration inconnue, SSH non ouvert ({S._court(str(x)) or "aucune adresse"})') from None
+    return str(a)
+
+
+def _ecrire_ssh(reseaux: list[str], adresse: str | None = None):
     d = f'{S.RUN}/ssh'
     os.makedirs(d, mode=0o700, exist_ok=True)
     g = _garde()
@@ -213,6 +235,7 @@ def _ecrire_ssh(reseaux: list[str]):
     qui = ' '.join(f'root@{r}' for r in reseaux) or 'root'
     S.ecrire_atomique(f'{d}/sshd_config', f"""# écrit par le socle à chaque ouverture de l'accès SSH
 Port 22
+{f'ListenAddress {adresse}' if adresse else '# toutes les adresses de la machine'}
 HostKey {_cle_hote()}
 PidFile none
 AllowUsers {qui}
@@ -244,9 +267,10 @@ Subsystem sftp internal-sftp -l INFO -f AUTHPRIV
     S.run(['/usr/sbin/sshd', '-t', '-f', f'{d}/sshd_config'])
 
 
-def pare_feu(ouvrir: bool, reseaux: list[str] | None = None) -> int:
+def pare_feu(ouvrir: bool, reseaux: list[str] | None = None, adresse: str | None = None) -> int:
     """Port 22 dans chaque chaîne d'entrée filtrante déjà en place : dans nftables un refus d'une autre table l'emporterait sur une table à
-    nous. Rappelé quand l'appli recharge ses règles (« socle ssh-parefeu »). Rend le nombre de chaînes ouvertes."""
+    nous. Rappelé quand l'appli recharge ses règles (« socle ssh-parefeu »). `adresse` : destination acceptée, toutes sinon. Rend le nombre
+    de chaînes ouvertes."""
     try:
         j = json.loads(S.run(['nft', '-j', '-a', 'list', 'ruleset'], check=False).stdout or '{}').get('nftables', [])
     except (ValueError, OSError):
@@ -264,6 +288,11 @@ def pare_feu(ouvrir: bool, reseaux: list[str] | None = None) -> int:
             continue
         regles = [[]] if not reseaux else [[f, 'saddr', '{ ' + ', '.join(l) + ' }'] for f, l in (('ip', v4), ('ip6', v6)) if l]
         for r in regles:
+            if adresse:
+                famille = 'ip6' if ':' in adresse else 'ip'
+                if r and r[0] != famille:
+                    continue                              # réseau de l'autre famille : aucun paquet ne peut correspondre
+                r = [*r, famille, 'daddr', adresse]
             if r and c['family'] not in ('inet', r[0]):
                 continue
             S.run(['nft', 'insert', 'rule', c['family'], c['table'], c['name'], *r, 'tcp', 'dport', '22', 'ct', 'state', 'new', 'counter',
@@ -274,20 +303,40 @@ def pare_feu(ouvrir: bool, reseaux: list[str] | None = None) -> int:
 
 def ssh_parefeu() -> int:
     c = _courant()
-    return pare_feu(bool(c['ouvert'] and c.get('ssh')), c.get('reseaux') or [])
+    return pare_feu(bool(c['ouvert'] and c.get('ssh') and not c.get('attente')), c.get('reseaux') or [], c.get('adresse'))
 
 
 # ---------------------------------------------------------------------------------------------- ouvrir, fermer
-def _appliquer(o: dict):
-    """Ouvre pour de bon ; en cas d'échec tout est refermé."""
+def _lancer_ssh(o: dict, adresse: str | None):
+    _ecrire_ssh(o['reseaux'], adresse)
+    pare_feu(True, o['reseaux'], adresse)
+    S.run(['systemctl', 'restart', UNITE])
+
+
+def _noter(o: dict):
+    S.ecrire_atomique(_ram(), json.dumps(dict(o, ouvert=True, vu=True), ensure_ascii=False), 0o600)
+
+
+def _appliquer(o: dict, attendre: bool = False):
+    """Ouvre pour de bon ; en cas d'échec tout est refermé. `attendre` (démarrage) : adresse d'administration pas encore connue, la console
+    s'ouvre et SSH suivra (ssh_suivre)."""
     try:
+        adresse = None
+        if o['ssh']:
+            try:
+                adresse = adresse_ssh()
+            except S.SocleErreur as x:
+                if not attendre:
+                    raise
+                o = dict(o, attente=True)
+                _alerte_attente(str(x))
+        if adresse:
+            o = dict(o, adresse=adresse)
         _ombre(_garde()['empreinte'])
         S.run(['systemctl', 'start', 'auditd.service'], check=False)         # commandes de root journalisées (pam_tty_audit → auditd → syslog)
-        S.ecrire_atomique(_ram(), json.dumps(dict(o, ouvert=True, vu=True), ensure_ascii=False), 0o600)
-        if o['ssh']:
-            _ecrire_ssh(o['reseaux'])
-            pare_feu(True, o['reseaux'])
-            S.run(['systemctl', 'restart', UNITE])
+        _noter(o)
+        if o['ssh'] and not o.get('attente'):
+            _lancer_ssh(o, adresse)
         else:
             _fermer_ssh()
         S.run(['systemctl', 'stop', 'socle-acces-fin.timer'], check=False)
@@ -325,6 +374,41 @@ def ouvrir(duree: str, ssh: bool, reseaux=(), auteur: str = '?', confirmation=No
     return etat()
 
 
+def _alerte_attente(raison: str):
+    S.alerte('socle-acces-ssh', 'warning', f'{raison} ; nouvel essai toutes les 5 minutes, la console reste ouverte', delai=10)
+
+
+def ssh_suivre() -> bool:
+    """Contrôle de 5 min, quand SSH est limité à l'adresse d'administration : sshd garde l'adresse de son lancement, il est relancé si elle a
+    changé (sessions ouvertes gardées), arrêté si elle n'est plus connue. Vrai si quelque chose a changé."""
+    c = _courant()
+    if not (c['ouvert'] and c.get('ssh') and (c.get('adresse') or c.get('attente'))):
+        return False
+    o = {k: v for k, v in c.items() if k not in ('ouvert', 'vu', 'attente', 'adresse')}
+    try:
+        a = adresse_ssh()
+    except S.SocleErreur as x:
+        if c.get('attente'):
+            return False
+        _fermer_ssh()
+        _noter(dict(o, attente=True))
+        _alerte_attente(str(x))
+        return True
+    if a and a == c.get('adresse'):
+        return False
+    try:
+        _lancer_ssh(o, a)
+    except Exception as x:
+        _fermer_ssh()
+        _noter(dict(o, attente=True))
+        _alerte_attente(f'SSH non ouvert : {S._court(str(x))}')
+        return True
+    _noter(dict(o, adresse=a) if a else o)
+    S.journal(f'accès SSH : écoute sur {a or "toutes les adresses"}')
+    S.alerte('socle-acces-ssh', 'ok', f'accès SSH ouvert sur {a or "toutes les adresses"}', delai=10)
+    return True
+
+
 def _fermer_ssh():
     S.run(['systemctl', 'stop', UNITE], check=False)
     with contextlib.suppress(Exception):
@@ -352,6 +436,8 @@ def fermer(auteur: str = '?', expire: bool = False) -> dict:
     if not expire:
         S.run(['loginctl', 'terminate-user', 'root'], check=False)
     S.console_audit('durée écoulée' if expire else auteur, 'accès système fermé')
+    if c.get('attente'):
+        S.alerte('socle-acces-ssh', 'ok', 'accès système fermé', delai=10)
     S.alerte('socle-acces', 'ok', 'accès système fermé' + (' (durée écoulée)' if expire else f' par {auteur}'), delai=10)
     return etat()
 
@@ -381,7 +467,8 @@ def demarrage() -> dict:
     """Au démarrage : accès « jusqu'à désactivation » repris ; tout autre accès est fermé par le redémarrage lui-même."""
     p = _garde()['permanent']
     if p and S.etat_initramfs().get('secours') != '1':
-        _appliquer({'ssh': bool(p.get('ssh')), 'reseaux': _reseaux(p.get('reseaux')), 'par': str(p.get('par'))[:64], 'depuis': p.get('depuis'), 'fin': None})
+        _appliquer({'ssh': bool(p.get('ssh')), 'reseaux': _reseaux(p.get('reseaux')), 'par': str(p.get('par'))[:64], 'depuis': p.get('depuis'), 'fin': None},
+                   attendre=True)
         S.console_audit('démarrage', 'accès système repris (jusqu\'à désactivation)')
     return etat()
 

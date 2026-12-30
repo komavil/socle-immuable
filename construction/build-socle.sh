@@ -296,6 +296,8 @@ grep -Eq '^root:[!*]' "$R/etc/shadow" || { echo "root a un mot de passe dans l'i
 [ ! -s "$R/etc/machine-id" ] || { echo "machine-id non vide" >&2; exit 1; }
 grep -qx 'IMAGE_ID=socle' "$R/usr/lib/os-release" && grep -qx "IMAGE_VERSION=$V" "$R/usr/lib/os-release" \
   && grep -qx "SYSEXT_LEVEL=$NIVEAU" "$R/usr/lib/os-release" || { echo "os-release : IMAGE_ID / IMAGE_VERSION / SYSEXT_LEVEL" >&2; exit 1; }
+# connexion par clé de machine jamais utilisée : son outil perd ses droits root
+chmod u-s,g-s "$R/usr/lib/openssh/ssh-keysign"
 chroot "$R" systemctl is-enabled socle-sain.service socle-integrite.timer systemd-networkd.service >/dev/null
 for u in apt-daily.timer apt-daily-upgrade.timer; do
   [ "$(chroot "$R" systemctl is-enabled "$u" 2>/dev/null || true)" != enabled ] || { echo "$u activé" >&2; exit 1; }

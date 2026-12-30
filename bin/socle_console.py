@@ -907,7 +907,7 @@ class Console:
             self.message(self.t('acces'), [self.t('annule')])
             return
         a = s._acces().ouvrir(duree, quoi == 's', [x.strip() for x in res.split(',') if x.strip()], self.qui, s.CONSOLE)
-        ips = [u.split('//')[-1].strip('/').split(':')[0] for u in s.adresses_web()]
+        ips = [a['ssh_adresse']] if a.get('ssh_adresse') else [u.split('//')[-1].strip('/').split(':')[0] for u in s.adresses_web()]
         self.message(self.t('acces'), ['!' + self._acces_texte(a), self.t('acces_shell')] + ([self.t('acces_ssh', v=i) for i in ips] if a['ssh'] else []) +
                      ['', self.t('acces_note')])
 

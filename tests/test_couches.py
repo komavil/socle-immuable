@@ -1193,13 +1193,14 @@ def test_garde_fou_service_declare_absent_refuse(tmp_path, gf):
         assert any(mot in x for x in gf.controler(str(haut), str(bas), [])['refus']), ligne
 
 
-def test_garde_fou_ordre_de_la_configuration(tmp_path, gf):
+@pytest.mark.parametrize('ou', ['usr/lib', 'etc'])
+def test_garde_fou_ordre_de_la_configuration(tmp_path, gf, ou):
     """Une appli qui appliquerait sa configuration avant le menu, ou changerait des réglages après leur dernière lecture, est refusée."""
     bas, haut = arbres(tmp_path)
-    d = haut / 'usr/lib/systemd/system'
+    d = haut / ou / 'systemd/system'          # les applis posent leurs unités dans /etc, les paquets dans /usr/lib
     d.mkdir(parents=True)
     c = haut / 'usr/lib/socle-immuable/app.conf'
-    c.parent.mkdir()
+    c.parent.mkdir(parents=True)
     base = 'SOCLE_APP=kyslog\nSOCLE_SERVICES="kyslog.service"\n'
     entier = base + ''.join(f'{k}="/usr/sbin/kyslog-ctl x"\n' for k in gf.CROCHETS_CONFIGURATION) + 'SOCLE_COULEUR="#37a1cc"\n'
     c.write_text(entier)
