@@ -51,7 +51,7 @@ RAM_MARGE = 256 << 20
 # (Xen, inconnu) et sur un serveur physique : une première fois demandée par l'administrateur, console à portée.
 VIRT_KEXEC = ('vmware', 'kvm', 'qemu', 'microsoft')
 CLE_NOYAU = 'Debian Secure Boot CA'
-SYS_KEXEC_FILE_LOAD = {'x86_64': 320}
+SYS_KEXEC_FILE_LOAD = {'x86_64': 320}              # arm64 : absent, le noyau Debian y est construit sans CONFIG_KEXEC_FILE
 KEXEC_FILE_UNLOAD = 1
 LIGNE_MAX = 2016                         # kexec-bzimage64.c : longueur, zéro final et 30 octets réservés sous cmdline_size (2047)
 
@@ -370,7 +370,7 @@ def _plus_a_chaud(conf: dict) -> list[str]:
     return [p.strip('/') + '/' for p in conf.get('SOCLE_A_CHAUD', '').split()
             if re.fullmatch(r'/usr/(lib|libexec|share)/[a-z0-9][A-Za-z0-9._+-]*(/[A-Za-z0-9._+-]+)*/?', p) and '..' not in p
             and not re.match(r'/usr/lib/(systemd|modules|udev|firmware|socle-immuable|sysusers\.d|tmpfiles\.d|sysctl\.d|'
-                             r'modprobe\.d|modules-load\.d|x86_64-linux-gnu|extension-release\.d)(/|$)', p)]
+                             r'modprobe\.d|modules-load\.d|x86_64-linux-gnu|aarch64-linux-gnu|extension-release\.d)(/|$)', p)]
 
 
 def _paquets_lus(p: str) -> dict | None:

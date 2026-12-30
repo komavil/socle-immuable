@@ -3,8 +3,8 @@
 # réparation depuis le support d'installation). Mêmes partitions partout (GPT) :
 #
 #   1  <LABEL>-ESP        FAT32, 512 Mio : systemd-boot, UKI de chaque version (EFI/Linux), empreintes signées (socle/)
-#   2  <app>_<version>    image système A (squashfs), type « root-x86-64 », UUID = 128 premiers bits de l'empreinte
-#   3  <app>_<v>_verity   arbre dm-verity A, type « root-x86-64-verity », UUID = 128 derniers bits
+#   2  <app>_<version>    image système A (squashfs), type « root » de l'architecture (x86-64, arm64), UUID = 128 premiers bits de l'empreinte
+#   3  <app>_<v>_verity   arbre dm-verity A, type « root-verity », UUID = 128 derniers bits
 #   4  _empty             emplacement B (écrit par systemd-sysupdate à la mise à jour)
 #   5  _empty             verity B
 #   6  <LABEL>-CONF       ext4, 256 Mio : fichier de configuration déclaratif signé et son historique
@@ -21,25 +21,32 @@
 #       appliance à deux images (socle commun, appli), chacune en A/B :
 #         1  <LABEL>-ESP          UKI du socle, socle/produit, socle/couches/appli/<app>_<v>.manifeste(.sig), actif,
 #                                 <app>.paires(.sig)
-#         2  socle_<sv>           socle A (1536 Mio), type « root-x86-64 »       3  socle_<sv>_verity (64 Mio)
+#         2  socle_<sv>           socle A (1536 Mio), type « root »              3  socle_<sv>_verity (64 Mio)
 #         4  _empty               socle B (écrit par systemd-sysupdate)           5  _empty
-#         6  <app>_<v>            appli A (1024 Mio), type « usr-x86-64 »         7  <app>_<v>_verity (32 Mio)
+#         6  <app>_<v>            appli A (1024 Mio), type « usr »                7  <app>_<v>_verity (32 Mio)
 #         8  _appli_vide          appli B                                         9  _appli_vide_verity
 #         10 <LABEL>-CONF         11 <LABEL>-DATA (facultatif)
 #       (aucun type de partition n'existe pour une extension : « usr » est pris pour l'appli ; un emplacement libre se
 #       reconnaît à son nom, écrit par « socle » à chaque mise à jour)
 #   socle-disque reparer-images (mêmes options, sans --donnees) : ESP et emplacements A des deux images réécrits,
 #                        emplacements B vidés ; partitions CONF et DATA conservées telles quelles
-# Artefacts : <app>_<v>_<uuid>.root.raw, <app>_<v>_<uuid>.verity.raw, <app>_<v>.efi, systemd-bootx64.efi,
+# Artefacts : <app>_<v>_<uuid>.root.raw, <app>_<v>_<uuid>.verity.raw, <app>_<v>.efi, systemd-boot<x64|aa64>.efi,
 #             [secours-<app>_<v>.efi], [SHA256SUMS, SHA256SUMS.gpg]
 set -euo pipefail
 
 T_ESP=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
-T_ROOT=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
-T_VERITY=2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5
 T_LINUX=0FC63DAF-8483-4772-8E79-3D69D8477DE4
-T_USR=8484680C-9521-48C6-9C11-B0720656F69E
-T_USR_VERITY=77FF5F63-E7B6-4633-ACF4-1565B864C0E6
+# types de partition (UAPI Discoverable Partitions Specification) et chargeur UEFI de l'architecture. Une machine n'écrit que des disques de
+# la sienne : la construction est native, l'installateur et le dépannage tournent sur la machine elle-même
+case "$(uname -m)" in
+  aarch64) EFI_ARCH=aa64
+    T_ROOT=B921B045-1DF0-41C3-AF44-4C6F280D3FAE; T_VERITY=DF3300CE-D69F-4C92-978C-9BFB0F38D820
+    T_USR=B0E01050-EE5F-4390-949A-9101B17104E9; T_USR_VERITY=6E11A4E7-FBCA-4DED-B9E9-E1A512BB664E ;;
+  *) EFI_ARCH=x64
+    T_ROOT=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709; T_VERITY=2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5
+    T_USR=8484680C-9521-48C6-9C11-B0720656F69E; T_USR_VERITY=77FF5F63-E7B6-4633-ACF4-1565B864C0E6 ;;
+esac
+CHARGEUR="systemd-boot$EFI_ARCH.efi"
 
 ACTION="${1:-}"; shift || true
 DISQUE="" ART="" APP="" LABEL="" VER="" DONNEES=0 SLOT=2048 VERITY=128 CONF=256 SECOURS=0 DSOCLE="" SVER="" DAPPLI=""
@@ -95,7 +102,7 @@ if [ "$ACTION" = ecrire-images ] || [ "$ACTION" = reparer-images ]; then
   shopt -s nullglob
   SR=("$DSOCLE/socle_${SVER}_"*.root.raw); SV=("$DSOCLE/socle_${SVER}_"*.verity.raw)
   [ ${#SR[@]} = 1 ] && [ ${#SV[@]} = 1 ] || { echo "fichiers du socle $SVER introuvables dans $DSOCLE" >&2; exit 1; }
-  UKI="$DSOCLE/socle_${SVER}.efi"; BOOT="$DSOCLE/systemd-bootx64.efi"
+  UKI="$DSOCLE/socle_${SVER}.efi"; BOOT="$DSOCLE/$CHARGEUR"
   for f in "$UKI" "$BOOT" "$DSOCLE/SHA256SUMS" "$DSOCLE/SHA256SUMS.gpg"; do
     [ -f "$f" ] || { echo "fichier absent : $f" >&2; exit 1; }
   done
@@ -152,8 +159,8 @@ if [ "$ACTION" = ecrire-images ] || [ "$ACTION" = reparer-images ]; then
   M="$(mktemp -d)"
   mount "$p" "$M"
   install -d "$M/EFI/BOOT" "$M/EFI/systemd" "$M/EFI/Linux" "$M/loader" "$M/socle/couches/appli"
-  install -m 0644 "$BOOT" "$M/EFI/BOOT/BOOTX64.EFI"
-  install -m 0644 "$BOOT" "$M/EFI/systemd/systemd-bootx64.efi"
+  install -m 0644 "$BOOT" "$M/EFI/BOOT/BOOT${EFI_ARCH^^}.EFI"
+  install -m 0644 "$BOOT" "$M/EFI/systemd/$CHARGEUR"
   install -m 0644 "$UKI" "$M/EFI/Linux/socle_${SVER}.efi"
   printf 'timeout 3\nconsole-mode keep\neditor no\nauto-entries no\nauto-firmware no\ndefault socle_*\n' > "$M/loader/loader.conf"
   for f in SHA256SUMS SHA256SUMS.gpg; do install -m 0644 "$DSOCLE/$f" "$M/socle/socle_${SVER}.$f"; done
@@ -188,8 +195,8 @@ fi
 shopt -s nullglob
 R=("$ART/${APP}_${VER}_"*.root.raw); V=("$ART/${APP}_${VER}_"*.verity.raw)
 [ ${#R[@]} = 1 ] && [ ${#V[@]} = 1 ] || { echo "artefacts root/verity de $APP $VER introuvables dans $ART" >&2; exit 1; }
-UKI="$ART/${APP}_${VER}.efi"; BOOT="$ART/systemd-bootx64.efi"
-[ -f "$UKI" ] && [ -f "$BOOT" ] || { echo "UKI ou systemd-bootx64.efi absent de $ART" >&2; exit 1; }
+UKI="$ART/${APP}_${VER}.efi"; BOOT="$ART/$CHARGEUR"
+[ -f "$UKI" ] && [ -f "$BOOT" ] || { echo "UKI ou $CHARGEUR absent de $ART" >&2; exit 1; }
 U1="$(basename "${R[0]}" .root.raw)"; U1="${U1#${APP}_${VER}_}"
 U2="$(basename "${V[0]}" .verity.raw)"; U2="${U2#${APP}_${VER}_}"
 [[ "$U1" =~ ^[0-9a-f-]{36}$ && "$U2" =~ ^[0-9a-f-]{36}$ ]] || { echo "UUID des artefacts invalides" >&2; exit 1; }
@@ -202,8 +209,8 @@ ecrire_esp() {
   local M; M="$(mktemp -d)"
   mount "$p" "$M"
   install -d "$M/EFI/BOOT" "$M/EFI/systemd" "$M/EFI/Linux" "$M/loader" "$M/socle"
-  install -m 0644 "$BOOT" "$M/EFI/BOOT/BOOTX64.EFI"
-  install -m 0644 "$BOOT" "$M/EFI/systemd/systemd-bootx64.efi"
+  install -m 0644 "$BOOT" "$M/EFI/BOOT/BOOT${EFI_ARCH^^}.EFI"
+  install -m 0644 "$BOOT" "$M/EFI/systemd/$CHARGEUR"
   if [ "$SECOURS" = 1 ]; then
     [ -f "$ART/secours-${APP}_${VER}.efi" ] || { umount "$M"; echo "UKI de secours absente" >&2; exit 1; }
     install -m 0644 "$ART/secours-${APP}_${VER}.efi" "$M/EFI/Linux/secours-${APP}_${VER}.efi"

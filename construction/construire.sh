@@ -39,13 +39,17 @@
 #                les disques par « qemu-img convert -O vmdk -o subformat=streamOptimized » et réunit OVF, manifeste
 #                SHA-256 et disques dans un tar USTAR, dans l'ordre de DSP0243 § 5.3 ; ovftool n'est pas utilisé)
 #       bruts    DIR/<app>-<v>-systeme.img.xz, DIR/<app>-<v>-donnees.img.xz   (Proxmox, KVM ; Hyper-V après conversion)
+#       Noms : <app>-<v>-<arch>.iso, <app>-<v>-usb-<arch>.img.xz ; <app>-<v>.ova, -systeme.img.xz et -donnees.img.xz pour amd64,
+#       <app>-<v>-arm64.ova, -systeme-arm64.img.xz et -donnees-arm64.img.xz pour arm64. L'architecture est celle du socle.
+# --arch amd64|arm64 (défaut : celle de cette machine, la seule qui se construise ici ; construction native) ; « artefacts » et « disques »
+# (image unique) : amd64 seulement.
 # Root requis (chroot, losetup, mount). Paquets hôtes : squashfs-tools fdisk dosfstools e2fsprogs xorriso mtools.
 set -euo pipefail
 # aucun message à l'écran : plymouth (« splash ») ; un port série déclaré ne force pas l'affichage en texte ; pas de curseur
 ECRAN="quiet loglevel=3 splash plymouth.ignore-serial-consoles vt.global_cursor_default=0"
 ICI="$(cd "$(dirname "$0")/.." && pwd)"
 ETAPE="${1:-}"; shift || true
-R="" OUT="" DISQUE_GO=8 DONNEES_GO=4 USB_GO=12 SECOURS_GO="" ISO_EXTRA="" DSOCLE="" DAPPLI="" FORMATS=iso,usb,ova OVF="" CLE_SOCLE=""
+R="" OUT="" DISQUE_GO=8 DONNEES_GO=4 USB_GO=12 SECOURS_GO="" ISO_EXTRA="" DSOCLE="" DAPPLI="" FORMATS=iso,usb,ova OVF="" CLE_SOCLE="" ARCH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --racine) R="$2"; shift 2 ;;
@@ -60,9 +64,18 @@ while [ $# -gt 0 ]; do
     --formats) FORMATS="$2"; shift 2 ;;
     --ovf) OVF="$2"; shift 2 ;;
     --cle-socle) CLE_SOCLE="$2"; shift 2 ;;
+    --arch) ARCH="$2"; shift 2 ;;
     *) echo "option inconnue : $1" >&2; exit 2 ;;
   esac
 done
+case "$(uname -m)" in
+  x86_64) NATIVE=amd64; EFI_ARCH=x64 ;;
+  aarch64) NATIVE=arm64; EFI_ARCH=aa64 ;;
+  *) echo "architecture $(uname -m) non prise en charge" >&2; exit 2 ;;
+esac
+ARCH="${ARCH:-$NATIVE}"; CHARGEUR="systemd-boot$EFI_ARCH.efi"
+[ "$ARCH" = "$NATIVE" ] || { echo "--arch $ARCH : à construire sur une machine $ARCH (celle-ci : $NATIVE)" >&2; exit 2; }
+case "$ETAPE:$ARCH" in artefacts:arm64|disques:arm64) echo "image unique : amd64 seulement (arm64 : deux images)" >&2; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "à lancer en root" >&2; exit 1; }
 [ -n "$OUT" ] || { echo "--sortie requis" >&2; exit 2; }
 install -d "$OUT"
@@ -110,11 +123,11 @@ if [ "$ETAPE" = artefacts-socle ]; then
   # les deux entrées du menu de l'ISO
   uki "installateur-socle_${VER}.efi" "${BASE/ splash / nosplash } socle.media=cd socle.installateur=1 systemd.unit=socle-installation.target multipath=off systemd.swap=0 noresume" "Installer / Install"
   uki "secours-socle_${VER}.efi" "${BASE/ splash / nosplash } socle.media=cd socle.secours=1 noresume" "Dépanner une machine installée / Repair an installed machine"
-  install -m 0644 "$R/usr/lib/systemd/boot/efi/systemd-bootx64.efi" "$OUT/systemd-bootx64.efi"
-  printf 'VERSION=%s\nNIVEAU=%s\nROOTHASH=%s\nNOYAU=%s\nIMAGE_OCTETS=%s\nUKI_OCTETS=%s\n' "$VER" "$NIV" "$RH" "$KVER" \
+  install -m 0644 "$R/usr/lib/systemd/boot/efi/$CHARGEUR" "$OUT/$CHARGEUR"
+  printf 'VERSION=%s\nARCH=%s\nNIVEAU=%s\nROOTHASH=%s\nNOYAU=%s\nIMAGE_OCTETS=%s\nUKI_OCTETS=%s\n' "$VER" "$ARCH" "$NIV" "$RH" "$KVER" \
     "$(stat -c %s "$OUT/socle_${VER}_${U1}.root.raw")" "$(stat -c %s "$OUT/socle_${VER}.efi")" > "$OUT/socle.env"
   (cd "$OUT" && sha256sum "socle_${VER}_${U1}.root.raw" "socle_${VER}_${U2}.verity.raw" "socle_${VER}.efi" \
-     "secours-socle_${VER}.efi" "installateur-socle_${VER}.efi" systemd-bootx64.efi > SHA256SUMS
+     "secours-socle_${VER}.efi" "installateur-socle_${VER}.efi" "$CHARGEUR" > SHA256SUMS
      # fichiers qui servent à construire les applis : signés eux aussi
      for f in socle.env "apt-listes-socle-${VER}.tar.zst" "paquets-socle-${VER}.txt" "entetes-noyau-${VER}.sha256"; do
        [ ! -f "$f" ] || sha256sum "$f" >> SHA256SUMS; done)
@@ -145,7 +158,7 @@ iso() {   # $1 = dossier de l'arborescence (fichiers dans /socle), $2 = nom du v
   rm -f "$efi"; truncate -s "${t}M" "$efi"
   mkfs.vfat -n "$fat" "$efi" >/dev/null
   mmd -i "$efi" ::/EFI ::/EFI/BOOT ::/EFI/Linux ::/loader
-  mcopy -i "$efi" "$arbre/socle/systemd-bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+  mcopy -i "$efi" "$arbre/socle/$CHARGEUR" "::/EFI/BOOT/BOOT${EFI_ARCH^^}.EFI"
   for u in "$@"; do mcopy -i "$efi" "$u" "::/EFI/Linux/$(basename "$u")"; done
   printf 'timeout 10\neditor no\nauto-entries no\nauto-firmware no\ndefault %s\n' "$(basename "$1")" > "$arbre.loader.conf"
   mcopy -i "$efi" "$arbre.loader.conf" ::/loader/loader.conf
@@ -162,7 +175,7 @@ controle_paire() {   # paire (socle, appli) contrôlée avec les clés et les ou
   # sa propre clé)
   gpgv --keyring "$CLE_SOCLE" "$DSOCLE/SHA256SUMS.gpg" "$DSOCLE/SHA256SUMS" || { echo "ÉCHEC : signature du socle refusée par la clé $CLE_SOCLE" >&2; rmdir "$t"; return 1; }
   (cd "$DSOCLE" && sha256sum --quiet -c SHA256SUMS) || { echo "ÉCHEC : fichiers du socle différents de SHA256SUMS" >&2; rmdir "$t"; return 1; }
-  for f in "$(basename "$img")" "$(basename "$ver")" "socle_${SV}.efi" "installateur-socle_${SV}.efi" "secours-socle_${SV}.efi" systemd-bootx64.efi socle.env; do
+  for f in "$(basename "$img")" "$(basename "$ver")" "socle_${SV}.efi" "installateur-socle_${SV}.efi" "secours-socle_${SV}.efi" "$CHARGEUR" socle.env; do
     grep -q " $f\$" "$DSOCLE/SHA256SUMS" || { echo "ÉCHEC : $f absent des empreintes signées du socle" >&2; rmdir "$t"; return 1; }
   done
   srh="$(val ROOTHASH "$DSOCLE/socle.env")"; rh="$(val ROOTHASH "$MAN")"
@@ -199,18 +212,20 @@ if [ "$ETAPE" = assembler ]; then
   MAN="$DAPPLI/${APP}_${AV}.manifeste"
   [ -f "$DSOCLE/SHA256SUMS.gpg" ] || { echo "socle non signé (SHA256SUMS.gpg absent)" >&2; exit 1; }
   [ -f "$MAN.sig" ] || { echo "image de l'appli non signée ($(basename "$MAN").sig absent)" >&2; exit 1; }
+  a="$(val ARCH "$DSOCLE/socle.env")"
+  [ "${a:-amd64}" = "$ARCH" ] || { echo "socle en ${a:-amd64}, $ARCH attendu" >&2; exit 1; }
   controle_paire || exit 1
   I=""
   fin() { [ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null; [ -n "$I" ] && rm -rf "$I"; true; }
   trap fin EXIT
   A=(--socle "$DSOCLE" --socle-version "$SV" --appli "$DAPPLI" --app "$APP" --label "$LABEL" --version "$AV")
-  N="$OUT/$APP-$AV"
+  N="$OUT/$APP-$AV"; S=""; [ "$ARCH" = amd64 ] || S="-$ARCH"      # amd64 : noms d'avant, sans suffixe
   comprimer() { xz -T0 -6 -c "$1" > "$2"; rm -f "$1"; }
   if veut iso; then
     I="$(mktemp -d "$OUT/iso.XXXXXX")"
     install -d "$I/arbre/socle/couches/appli"
     # /socle : mêmes fichiers que les dossiers publiés, plus ce que l'initramfs lit sur l'ESP d'une machine installée
-    F=("$DSOCLE/socle_${SV}_"*.root.raw "$DSOCLE/socle_${SV}_"*.verity.raw "$DSOCLE/socle_${SV}.efi" "$DSOCLE/systemd-bootx64.efi" \
+    F=("$DSOCLE/socle_${SV}_"*.root.raw "$DSOCLE/socle_${SV}_"*.verity.raw "$DSOCLE/socle_${SV}.efi" "$DSOCLE/$CHARGEUR" \
        "$DSOCLE/SHA256SUMS" "$DSOCLE/SHA256SUMS.gpg" "$DAPPLI/${APP}_${AV}_"*.appli.raw "$DAPPLI/${APP}_${AV}_"*.appli-verity.raw "$MAN" "$MAN.sig")
     [ ! -f "$DAPPLI/$APP.paires" ] || F+=("$DAPPLI/$APP.paires" "$DAPPLI/$APP.paires.sig")
     for p in "${F[@]}"; do
@@ -224,20 +239,20 @@ if [ "$ETAPE" = assembler ]; then
     # dépannage : le support est monté sur /efi, les empreintes signées y sont lues sous le nom qu'elles ont sur l'ESP
     for s in SHA256SUMS SHA256SUMS.gpg; do cp "$DSOCLE/$s" "$I/arbre/socle/socle_${SV}.$s"; done
     [ ! -f "$DAPPLI/$APP.paires" ] || cp "$DAPPLI/$APP.paires" "$DAPPLI/$APP.paires.sig" "$I/arbre/socle/couches/appli/"
-    iso "$I/arbre" "$(volume_iso "$LABEL" "$AV")" "${LABEL:0:7}-ISO" "$N-amd64.iso" \
+    iso "$I/arbre" "$(volume_iso "$LABEL" "$AV")" "${LABEL:0:7}-ISO" "$N-$ARCH.iso" \
       "$DSOCLE/installateur-socle_${SV}.efi" "$DSOCLE/secours-socle_${SV}.efi"
     rm -rf "$I"; I=""
   fi
-  if veut usb; then image "$N-usb.img" "$USB_GO" ecrire-images "${A[@]}" --donnees reste; comprimer "$N-usb.img" "$N-usb-amd64.img.xz"; fi
+  if veut usb; then image "$N-usb.img" "$USB_GO" ecrire-images "${A[@]}" --donnees reste; comprimer "$N-usb.img" "$N-usb-$ARCH.img.xz"; fi
   if veut ova || veut bruts; then
     image "$N-systeme.img" "$DISQUE_GO" ecrire-images "${A[@]}" --donnees 0
     image "$N-donnees.img" "$DONNEES_GO" donnees --label "$LABEL"
-    ! veut ova || python3 -I "$OVF" --version "$AV" --systeme "$N-systeme.img" --donnees "$N-donnees.img" --sortie "$N.ova"
-    if veut bruts; then comprimer "$N-systeme.img" "$N-systeme.img.xz"; comprimer "$N-donnees.img" "$N-donnees.img.xz"
+    ! veut ova || python3 -I "$OVF" --version "$AV" --systeme "$N-systeme.img" --donnees "$N-donnees.img" --sortie "$N$S.ova" ${S:+--arch "$ARCH"}
+    if veut bruts; then comprimer "$N-systeme.img" "$N-systeme$S.img.xz"; comprimer "$N-donnees.img" "$N-donnees$S.img.xz"
     else rm -f "$N-systeme.img" "$N-donnees.img"; fi
   fi
   printf '%s:%s\n' "$SV" "$AV" > "$OUT/PAIRE"
-  (cd "$OUT" && find . -maxdepth 1 -type f -name "$APP-$AV*" ! -name '*.SHA256SUMS' -printf '%f\n' | sort | xargs sha256sum > "$APP-$AV.SHA256SUMS")
+  (cd "$OUT" && find . -maxdepth 1 -type f -name "$APP-$AV*" ! -name '*.SHA256SUMS' -printf '%f\n' | sort | xargs sha256sum > "$APP-$AV$S.SHA256SUMS")
   ls -la "$OUT"
   exit 0
 fi
@@ -278,9 +293,9 @@ if [ "$ETAPE" = artefacts ]; then
   uki "secours-${APP}_${VER}.efi" "${BASE/ splash / nosplash } socle.secours=1" "$APP $VER (secours / rescue)"
   BASE="${BASE/ splash / nosplash }"
   uki "installateur-${APP}_${VER}.efi" "${BASE/boot=socle/boot=socle socle.media=cd socle.installateur=1 systemd.unit=socle-installation.target}" "$APP $VER (installation)"
-  install -m 0644 "$R/usr/lib/systemd/boot/efi/systemd-bootx64.efi" "$OUT/systemd-bootx64.efi"
+  install -m 0644 "$R/usr/lib/systemd/boot/efi/$CHARGEUR" "$OUT/$CHARGEUR"
   (cd "$OUT" && sha256sum "${APP}_${VER}_${U1}.root.raw" "${APP}_${VER}_${U2}.verity.raw" "${APP}_${VER}.efi" \
-     "secours-${APP}_${VER}.efi" "installateur-${APP}_${VER}.efi" systemd-bootx64.efi > SHA256SUMS)
+     "secours-${APP}_${VER}.efi" "installateur-${APP}_${VER}.efi" "$CHARGEUR" > SHA256SUMS)
   printf 'APP=%s\nLABEL=%s\nVERSION=%s\nROOTHASH=%s\nNOYAU=%s\nIMAGE_OCTETS=%s\n' "$APP" "$LABEL" "$VER" "$RH" "$KVER" \
     "$(stat -c %s "$OUT/${APP}_${VER}_${U1}.root.raw")" > "$OUT/image.env"
   chmod 0644 "$OUT"/*.root.raw "$OUT"/*.verity.raw "$OUT"/*.efi
@@ -339,13 +354,13 @@ if [ "$ETAPE" = disques ]; then
   install -d "$I/arbre/socle"
   # motifs développés dans $OUT (pas dans le dossier courant) ; chaque fichier de l'image est obligatoire
   for p in "$OUT/${APP}_${VERSION}_"*.root.raw "$OUT/${APP}_${VERSION}_"*.verity.raw "$OUT/${APP}_${VERSION}.efi" \
-           "$OUT/systemd-bootx64.efi" "$OUT/SHA256SUMS" "$OUT/SHA256SUMS.gpg"; do
+           "$OUT/$CHARGEUR" "$OUT/SHA256SUMS" "$OUT/SHA256SUMS.gpg"; do
     [ -f "$p" ] || { echo "ISO : fichier de l'image absent : $p" >&2; exit 1; }
     ln "$p" "$I/arbre/socle/$(basename "$p")" 2>/dev/null || cp "$p" "$I/arbre/socle/$(basename "$p")"
   done
   ls "$I/arbre/socle/"*.root.raw "$I/arbre/socle/"*.verity.raw >/dev/null || { echo "ISO : image système absente" >&2; exit 1; }
   [ -n "$ISO_EXTRA" ] && cp -a "$ISO_EXTRA/." "$I/arbre/"
-  iso "$I/arbre" "$(volume_iso "$LABEL" "$VERSION")" "${LABEL}-ISO" "$OUT/$APP-$VERSION-amd64.iso" "$OUT/installateur-${APP}_${VERSION}.efi"
+  iso "$I/arbre" "$(volume_iso "$LABEL" "$VERSION")" "${LABEL}-ISO" "$OUT/$APP-$VERSION-$ARCH.iso" "$OUT/installateur-${APP}_${VERSION}.efi"
   rm -rf "$I"
   ls -la "$OUT"/*.img "$OUT"/*.iso
   exit 0

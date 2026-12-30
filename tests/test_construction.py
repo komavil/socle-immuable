@@ -59,7 +59,7 @@ def test_compiler_modules_refuse_avant_tout_travail(tmp_path):
 def test_fichiers_de_construction_des_applis_signes():
     t = (ICI / 'construction/construire.sh').read_text()
     for f in ('apt-listes-socle-', 'paquets-socle-', 'entetes-noyau-'):
-        assert f in t[t.index('systemd-bootx64.efi > SHA256SUMS'):][:500]
+        assert f in t[t.index('"$CHARGEUR" > SHA256SUMS'):][:500]
     b = (ICI / 'construction/build-socle.sh').read_text()
     assert b.index('entetes-noyau-$V.sha256"') < b.index('artefacts-socle --racine')
     assert b.index('> "$OUT/paquets-socle-$V.txt"') < b.index('artefacts-socle --racine')

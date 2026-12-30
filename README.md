@@ -62,10 +62,10 @@ protéger comme la machine elle-même.
 | # | Nom GPT | Type | Taille | Rôle |
 |---|---|---|---|---|
 | 1 | `<LABEL>-ESP` | ESP | 512 Mio | systemd-boot, UKI de chaque emplacement, `loader.conf`, `SHA256SUMS(.gpg)` |
-| 2 | `<app>_<v>` | racine x86-64 (attribut 60) | 2 Gio | emplacement A : squashfs |
-| 3 | `<app>_<v>_verity` | verity x86-64 | 128 Mio | arbre dm-verity de A |
-| 4 | `_empty` | racine x86-64 | 2 Gio | emplacement B (libre) |
-| 5 | `_empty` | verity x86-64 | 128 Mio | arbre de B |
+| 2 | `<app>_<v>` | racine de l'architecture (attribut 60) | 2 Gio | emplacement A : squashfs |
+| 3 | `<app>_<v>_verity` | verity de l'architecture | 128 Mio | arbre dm-verity de A |
+| 4 | `_empty` | racine | 2 Gio | emplacement B (libre) |
+| 5 | `_empty` | verity | 128 Mio | arbre de B |
 | 6 | `<LABEL>-CONF` | Linux | 256 Mio | configuration signée (ext4) |
 | 7 | `<LABEL>-DATA` | Linux | reste | données (clé USB, ISO « partition ») ; sinon disque séparé |
 
@@ -623,6 +623,35 @@ sans nouvelle version (`outils/paires.py redater`). Fenêtre supportée : paire 
 - Bornes : nom de partition GPT, 36 caractères (`kstore-vcenter_0.0.1-alpha_verity` : 33) ; nom de volume ISO 9660, majuscules, chiffres et
   `_` (`KSTORE_0_0_1_ALPHA`) ; paquet Debian d'une appli : `0.0.1~alpha`, seule forme que dpkg classe avant `0.0.1`.
 
+### Architectures : amd64 et arm64
+
+| | amd64 | arm64 |
+|---|---|---|
+| Construction | machine x86_64 (GitHub `ubuntu-24.04`) | machine aarch64 (GitHub `ubuntu-24.04-arm`, dépôts publics seulement) |
+| Option, réglages | `--arch amd64` (défaut) | `--arch arm64` ; `ARCH=` dans `socle.env` et `couche.env` |
+| Chargeur UEFI | `systemd-bootx64.efi`, `BOOTX64.EFI` | `systemd-bootaa64.efi`, `BOOTAA64.EFI` |
+| Types de partition | racine, verity, usr et usr-verity x86-64 | les mêmes, arm64 ([spécification](https://uapi-group.org/specifications/specs/discoverable_partitions_specification/)) |
+| Noyau | `linux-image-amd64` | `linux-image-arm64` (pages de 4 Kio, image EFI non compressée) |
+| Microcode du processeur | Intel et AMD, dans l'initramfs | aucun : livré par le microprogramme de la machine |
+| Port série | `ttyS0` | `ttyAMA0`, et `ttyS0` s'il existe |
+| Mise en service | services, soft-reboot, kexec, complète | sans kexec : noyau Debian construit sans `CONFIG_KEXEC_FILE` |
+| Livrables | `<app>-<v>-amd64.iso`, `-usb-amd64.img.xz`, `<app>-<v>.ova` | `<app>-<v>-arm64.iso`, `-usb-arm64.img.xz`, `<app>-<v>-arm64.ova` |
+| Fichiers de mise à jour | `SHA256SUMS`, `socle_<v>…`, `<app>.paires`… | les mêmes avec `arm64_` devant (`construction/noms-publies.sh`) |
+
+- Construction native, jamais d'émulation : `--arch` d'une autre architecture que celle de la machine est refusé.
+- Les deux architectures d'une version sont dans la même release. Chaque machine ne demande que ses noms ; une image de l'autre
+  architecture est en plus refusée par les fichiers signés : `ARCHITECTURE` du manifeste de l'appli et de la liste des paires (une liste et
+  une série par architecture), `SOCLE_ARCHITECTURE` de l'image du socle. Sans ces lignes : amd64. Une machine amd64 déjà installée n'a rien à changer.
+- Matériel arm64 : serveur ou VM à microprogramme UEFI (ACPI). Un Raspberry Pi démarre par son propre microprogramme, sans UEFI : il lui
+  faut une image à part, qui n'existe pas.
+- `.ova` arm64 : ESXi-Arm la déploie, par vCenter ou ovftool
+  ([exemple](https://williamlam.com/2020/10/packer-reference-for-photonos-arm-nfs-virtual-appliance-using-ovf-properties-for-esxi-arm.html)) ;
+  VirtualBox sur hôte Arm, 7.2 ou plus récent ([versions](https://www.virtualbox.org/wiki/Changelog-7.2)) ; pas VMware Fusion sur Apple
+  Silicon, qui n'importe aucun OVF ([réponse](https://community.broadcom.com/communities/community-home/digestviewer/viewthread?GroupId=7165&MessageKey=9f6c5e41-a4b6-4de2-a82b-da45ac3dff77&CommunityKey=0c3a2021-5113-4ad1-af9e-018f5da40bc0)) :
+  l'ISO y sert. Le noyau Debian arm64 n'a pas le pilote PVSCSI : disques en SATA ou NVMe dans l'OVF. Le script `--ovf` du produit
+  reçoit `--arch arm64`.
+- État : code et tests seulement ; aucune image arm64 construite ni démarrée.
+
 ### Mise à jour et retour arrière
 
 - `socle maj-appliquer [--source DOSSIER|URL] [--couche socle|appli]` écrit **une** image, la prochaine étape. Tant
@@ -816,7 +845,7 @@ l'initramfs construit, disque portant l'UUID recopié sans le jeton ignoré au d
 Deux images : `tests/test_couches.py` (signatures gpg réelles avec des clés jetables, règle de compatibilité jouée des
 deux côtés, initramfs exécuté sous busybox, écriture, chemins, garde-fou), `test_paires.py`, `test_construction.py`,
 `test_banc_deux_images.py` (matrice jouée contre une appliance simulée, juste puis défectueuse), `test_veille_debian.py`,
-`test_workflows.py`, `test_etat_scelle.py`, `test_cles_produits.py`. Ce qu'elles ne prouvent pas (dm-verity, overlay et systemd-boot réels, construction) est la matrice
+`test_workflows.py`, `test_architecture.py` (amd64 et arm64), `test_etat_scelle.py`, `test_cles_produits.py`. Ce qu'elles ne prouvent pas (dm-verity, overlay et systemd-boot réels, construction) est la matrice
 du banc.
 
 Mise en service : `tests/test_voies.py` (décisions, contrôles, retours, coupure à chaque étape, attaques ; systemctl, dm-verity et
@@ -824,6 +853,8 @@ l'appel kexec simulés) et `tests/outils/racine-isolee.sh` : vrais montages de l
 systemd rejouée. Ni soft-reboot ni kexec réels : au banc.
 
 ## English summary
+
+Two architectures, amd64 and arm64 (UEFI servers and VMs), each built natively; both are published in the same release and update files for arm64 start with `arm64_`. A machine only reads and accepts its own architecture (signed files). No arm64 image has been built or booted yet; Raspberry Pi is not covered.
 
 Shared immutable base for the Debian 13 appliances: read-only squashfs system image verified by dm-verity at every
 boot (root hash inside a unified kernel image), systemd-boot A/B slots with automatic boot assessment (two tries,

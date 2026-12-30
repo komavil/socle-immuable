@@ -10,6 +10,9 @@ déclarer `SOCLE_CONFIG_REELLE`, `SOCLE_CONFIG_REVENIR`, `SOCLE_CONFIG_DESTINATI
 `SOCLE_REINITIALISER` et `SOCLE_COULEUR`, et livrer ses quatre images d'écran (`outils/ecran-appli.py`).
 
 ### Ajouté
+- **arm64** (serveurs et VM UEFI), à côté d'amd64 : `--arch arm64` sur les scripts de construction, native seulement ; types de partition,
+  chargeur, port série et noms de livrables propres à l'architecture ; fichiers de mise à jour préfixés `arm64_` dans la release commune ;
+  image, manifeste ou liste d'une autre architecture refusés. Noms et formats d'amd64 inchangés. Aucune image arm64 construite ni essayée.
 - **Retour à une ancienne configuration sans rendre un accès retiré** : crochet `SOCLE_CONFIG_REVENIR`, appelé avant toute signature au menu du
   démarrage et à la reprise d'une copie de la destination ; refus, erreur ou 30 s passées : dernière version gardée, alerte avec la raison.
 - **Écrans** du démarrage à l'arrêt au logo et à la couleur de l'appli, sans ligne de code ; barre qui suit les étapes réelles, 100 % quand

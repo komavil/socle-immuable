@@ -16,6 +16,8 @@ de cette liste, et n'accepte jamais une liste de série plus basse que celle qu'
         appliance signale une liste de plus de 90 jours, signe d'un miroir figé
     paires.py lire --liste kyslog.paires
 
+Une liste par architecture (ligne ARCHITECTURE, absente pour amd64) : celle du socle et de l'appli donnés.
+
 Chaque écriture augmente SERIE et rend l'ancienne signature fausse : le script efface `<liste>.sig`. Signature :
     gpg --homedir <trousseau du produit> --detach-sign --output kyslog.paires.sig kyslog.paires
 """
@@ -39,6 +41,7 @@ class SocleErreur(Exception):
     pass
 
 
+ARCHITECTURES = {'amd64': 'x86-64', 'arm64': 'arm64'}      # nom Debian (socle.env) : nom systemd (manifeste, liste)
 C.S = types.SimpleNamespace(SocleErreur=SocleErreur)       # analyse seule : rien du système n'est appelé
 
 
@@ -49,8 +52,9 @@ def valeurs(f: Path) -> dict:
 
 
 def ecrire(f: Path, app: str, serie: int, paires: list, socles: dict):
+    arch = '' if C.ARCH == 'x86-64' else f'ARCHITECTURE={C.ARCH}\n'
     utiles = [v for v in sorted(socles, key=C.num) if any(p[0] == v for p in paires)]
-    texte = (f'PAIRES=1\nAPP={app}\nSERIE={serie}\nDATE={time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}\nCOURANTE={":".join(paires[-1])}\n'
+    texte = (f'PAIRES=1\nAPP={app}\nSERIE={serie}\nDATE={time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}\nCOURANTE={":".join(paires[-1])}\n{arch}'
              + ''.join(f'SOCLE={v}:{socles[v]["noyau"]}:{socles[v]["niveau"]}\n' for v in utiles)
              + ''.join(f'PAIRE={":".join(p)}\n' for p in paires))
     C.paires_analyser(texte, app)                           # relue par la règle même des appliances
@@ -63,6 +67,7 @@ def ecrire(f: Path, app: str, serie: int, paires: list, socles: dict):
 def lire(f: Path) -> tuple[str, dict]:
     texte = f.read_text(encoding='utf-8')
     app = next((l[4:] for l in texte.splitlines() if l.startswith('APP=')), '')
+    C.ARCH = next((l[13:] for l in texte.splitlines() if l.startswith('ARCHITECTURE=')), 'x86-64')
     return app, C.paires_analyser(texte, app)
 
 
@@ -70,12 +75,16 @@ def ajouter(liste: Path, dsocle: Path, dappli: Path) -> str:
     s, e = valeurs(dsocle / 'socle.env'), valeurs(dappli / 'couche.env')
     socle = {'version': s['VERSION'], 'noyau': s['NOYAU'], 'niveau': s['NIVEAU']}
     man = C.manifeste_analyser((dappli / f'{e["APP"]}_{e["VERSION"]}.manifeste').read_text(encoding='utf-8'))
+    C.ARCH = ARCHITECTURES[s.get('ARCH', 'amd64')]            # celle du socle, pas de cette machine
     refus = C.compatible_versions(man, socle)
     if refus:
         raise SocleErreur(f'{e["APP"]} {e["VERSION"]} et socle {socle["version"]} : {refus}')
     serie, paires, socles = 0, [], {}
     if liste.exists():
+        arch = C.ARCH
         app, l = lire(liste)
+        if C.ARCH != arch:
+            raise SocleErreur(f'{liste} est la liste de l\'architecture {C.ARCH}, ce socle est {arch} : une liste par architecture')
         if app != e['APP']:
             raise SocleErreur(f'{liste} est la liste de « {app} », pas de « {e["APP"]} »')
         serie, paires, socles = l['serie'], l['paires'], l['socles']

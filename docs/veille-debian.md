@@ -24,7 +24,7 @@ Rien de la machine ne part : seuls des fichiers publics entiers sont télécharg
 ## De nuit
 
 `.github/workflows/veille-debian.yml`, à 2 h 37 (Paris) : relevé, ticket `veille-debian` créé ou tenu à jour, socle
-candidat construit **non signé** et gardé 7 jours en artefact. Il ne publie jamais. GitHub ne lance un flux planifié que
+candidat construit (amd64 et arm64) **non signé** et gardé 7 jours en artefact. Il ne publie jamais. GitHub ne lance un flux planifié que
 depuis la branche par défaut et le désactive après 60 jours sans activité du dépôt : absence de rapport récent = vérifier
 l'onglet Actions.
 

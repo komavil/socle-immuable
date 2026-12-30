@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Construction de l'image du socle, en deux travaux séparés :
+# Construction de l'image du socle, amd64 et arm64, en deux travaux séparés :
 #   construire  sans aucun secret : image, UKI, SHA256SUMS non signé, liste des paquets → artefact ;
 #   signer      dans l'environnement protégé « publication » (relecteur obligatoire : GitHub attend l'approbation avant
 #               de donner les secrets au travail) : signe SHA256SUMS, contrôle avec la clé publique du dépôt, prépare une
@@ -42,19 +42,28 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: socle-${{ inputs.version }}
-          path: dist
+          path: dist/amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: socle-${{ inputs.version }}-arm64
+          path: dist/arm64
       - env:
           CLE: ${{ secrets.SOCLE_CLE_PRIVEE }}
           PHRASE: ${{ secrets.SOCLE_CLE_PHRASE }}
           GH_TOKEN: ${{ github.token }}
           V: ${{ inputs.version }}
         run: |
-          (cd dist && sha256sum --quiet -c SHA256SUMS)
+          for a in amd64 arm64; do (cd "dist/$a" && sha256sum --quiet -c SHA256SUMS && grep -qx "ARCH=$a" socle.env); done
           export GNUPGHOME="$RUNNER_TEMP/trousseau"
           install -d -m 0700 "$GNUPGHOME"
           printf '%s' "$CLE" | gpg --batch --import
-          printf '%s' "$PHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --output dist/SHA256SUMS.gpg dist/SHA256SUMS
+          for a in amd64 arm64; do
+            printf '%s' "$PHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --output "dist/$a/SHA256SUMS.gpg" "dist/$a/SHA256SUMS"
+          done
           gpgconf --kill all; rm -rf "$GNUPGHOME"
-          gpgv --keyring "$PWD/cles/socle.gpg" dist/SHA256SUMS.gpg dist/SHA256SUMS
-          (cd dist && tar -cf "entetes-noyau-$V.tar" "entetes-noyau-$V" && rm -rf "entetes-noyau-$V")
-          gh release create "v$V" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "socle $V" --notes "Socle $V, en brouillon : à publier après les essais au banc." dist/*
+          for a in amd64 arm64; do
+            gpgv --keyring "$PWD/cles/socle.gpg" "dist/$a/SHA256SUMS.gpg" "dist/$a/SHA256SUMS"
+            (cd "dist/$a" && tar -cf "entetes-noyau-$V.tar" "entetes-noyau-$V" && rm -rf "entetes-noyau-$V")
+            construction/noms-publies.sh "$a" "dist/$a"
+          done
+          gh release create "v$V" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "socle $V" --notes "Socle $V, en brouillon : à publier après les essais au banc." dist/amd64/* dist/arm64/*

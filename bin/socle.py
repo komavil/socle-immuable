@@ -114,6 +114,10 @@ EFIG = '4a67b082-0a4c-41cf-b6c7-440b29bb8c4f'
 PUBRING = '/usr/lib/systemd/import-pubring.gpg'
 GEN_MAX = 100
 VER_RE = re.compile(r'^\d+\.\d+\.\d+$')
+# chargeur UEFI et type de la partition racine (UAPI Discoverable Partitions Specification) de l'architecture de la machine
+EFI_ARCH, T_ROOT = ('aa64', 'B921B045-1DF0-41C3-AF44-4C6F280D3FAE') if os.uname().machine == 'aarch64' else \
+    ('x64', '4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709')
+CHARGEUR = f'systemd-boot{EFI_ARCH}.efi'
 # Appli : suffixe SemVer permis (0.0.1-alpha < 0.0.1-beta < 0.0.1-rc < 0.0.1). Jamais pour le socle : systemd-sysupdate et systemd-boot
 # classent « 0.0.1-alpha » après « 0.0.1 » (UAPI.10).
 SUFFIXES = ('alpha', 'beta', 'rc')
@@ -598,7 +602,7 @@ def emplacements() -> list[dict]:
     en_service = uuid_de(rh[:32]) if len(rh) == 64 else ''
     for p in parts:
         t = (p.get('type') or '').upper()
-        if t not in ('4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709',):
+        if t != T_ROOT:
             continue
         nom = p.get('name') or ''
         m = re.fullmatch(r'([a-z][a-z0-9-]*)_(\d+\.\d+\.\d+)', nom)
@@ -775,7 +779,7 @@ def esp_ecarts(app: str) -> list[str]:
     """Fichiers de l'ESP qui peuvent changer ce qui démarre sans être du socle : liste fermée. Sans Secure Boot, rien
     n'empêche de les poser disque en main ; ce contrôle les fait voir (étude, « Limites »)."""
     out, sums = [], {}
-    chargeurs = {'efi/boot/bootx64.efi', 'efi/systemd/systemd-bootx64.efi'}
+    chargeurs = {f'efi/boot/boot{EFI_ARCH}.efi', f'efi/systemd/{CHARGEUR}'}
     for racine, dossiers, fichiers in os.walk(ESP):
         rel = os.path.relpath(racine, ESP)
         rel = '' if rel == '.' else rel + '/'
@@ -871,15 +875,15 @@ def integrite(planifie: bool = False, verrou_tenu: bool = False) -> dict:
         c('image système', True, 'support d\'installation (lecture seule)')
     # 3. ESP : chargeur contre la copie de l'image (vérifiée), UKI contre les empreintes signées
     if os.path.isdir(f'{ESP}/EFI'):
-        ref = '/usr/lib/systemd/boot/efi/systemd-bootx64.efi'
+        ref = f'/usr/lib/systemd/boot/efi/{CHARGEUR}'
         if os.path.exists(ref):
             h = sha256_fichier(ref)
-            for f in ('EFI/BOOT/BOOTX64.EFI', 'EFI/systemd/systemd-bootx64.efi'):
+            for f in (f'EFI/BOOT/BOOT{EFI_ARCH.upper()}.EFI', f'EFI/systemd/{CHARGEUR}'):
                 pf = f'{ESP}/{f}'
                 if os.path.exists(pf):
                     hf = sha256_fichier(pf)
                     autre = '' if hf == h else next((v for v in sorted({x['version'] for x in entrees()}) for s, ok, _ in
-                                                     (_sums_locaux(v, app),) if ok and s.get('systemd-bootx64.efi') == hf), '')
+                                                     (_sums_locaux(v, app),) if ok and s.get(CHARGEUR) == hf), '')
                     c(f'chargeur {f}', hf == h or autre, 'identique à celui de l\'image' if hf == h else
                       (f'celui de la version {autre} installée, signé' if autre else 'DIFFÉRENT de celui de l\'image'))
         sums, sig_ok, detail = _sums_locaux(version, app)
@@ -976,7 +980,7 @@ def attester(depuis: str | None = None) -> dict:
     try:
         with tempfile.TemporaryDirectory() as t:
             for n in ('SHA256SUMS', 'SHA256SUMS.gpg'):
-                req = urllib.request.Request(f'{base}/{n}', headers={'User-Agent': 'socle-immuable'})
+                req = urllib.request.Request(f'{base}/{_nom_publie(n)}', headers={'User-Agent': 'socle-immuable'})
                 with urllib.request.urlopen(req, timeout=30) as r, open(f'{t}/{n}', 'wb') as f:
                     _recopier(r, f, 4 << 20, n, 60)
             ok, detail = verifier_signature(f'{t}/SHA256SUMS', f'{t}/SHA256SUMS.gpg')
@@ -2772,8 +2776,9 @@ def _appliquer_version(n: int, redemarrer: bool = True) -> dict:
 def _ports_serie() -> list[str]:
     """Consoles série du noyau, et premier port série s'il existe vraiment (type 0 : aucun composant derrière)."""
     noms = [n for n in (lire('/sys/class/tty/console/active', '') or '').split() if not re.fullmatch(r'tty\d+', n)]
-    if (lire('/sys/class/tty/ttyS0/type', '0') or '0').strip() != '0' and 'ttyS0' not in noms:
-        noms.append('ttyS0')
+    for n in ('ttyS0', 'ttyAMA0'):                     # ttyAMA0 : port série des serveurs et des VM arm64 (PL011)
+        if (lire(f'/sys/class/tty/{n}/type', '0') or '0').strip() != '0' and n not in noms:
+            noms.append(n)
     return [f'/dev/{n}' for n in noms if re.fullmatch(r'[A-Za-z][A-Za-z0-9]{1,15}', n)]
 
 
@@ -4287,13 +4292,18 @@ def _sums_source(source: str) -> tuple[str, str]:
         raise
 
 
+def _nom_publie(n: str) -> str:
+    return _couches().publie(n)
+
+
 def _sums_source_dans(source: str, t: str) -> tuple[str, str]:
     for n in ('SHA256SUMS', 'SHA256SUMS.gpg'):
+        p = _nom_publie(n)
         if source.startswith('/'):
             # dossier local écrit par le service de l'appli (envoi depuis le poste) : jamais un lien symbolique ni un
             # fichier spécial (/dev/zero remplirait /run), taille bornée (2026-12-27, revue du socle du plugin vCenter)
             try:
-                fd = os.open(f'{source}/{n}', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(f'{source}/{p}', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except OSError as e:
                 raise SocleErreur(f'{n} : absent ou lien symbolique refusé ({e.strerror})') from None
             with os.fdopen(fd, 'rb') as f, open(f'{t}/{n}', 'wb') as o:
@@ -4304,7 +4314,7 @@ def _sums_source_dans(source: str, t: str) -> tuple[str, str]:
                     raise SocleErreur(f'{n} : fichier trop grand')
                 o.write(b)
         else:
-            req = urllib.request.Request(f'{source}/{n}', headers={'User-Agent': 'socle-immuable'})
+            req = urllib.request.Request(f'{source}/{p}', headers={'User-Agent': 'socle-immuable'})
             with ouvrir_url(req, 60) as r, open(f'{t}/{n}', 'wb') as f:
                 _recopier(r, f, 4 << 20, n, 60)
     ok, detail = verifier_signature(f'{t}/SHA256SUMS', f'{t}/SHA256SUMS.gpg')
@@ -4427,10 +4437,10 @@ def _copie_verifiee(src: str, app: str, cible: str, noms: dict, sums: str, sig: 
         raise SocleErreur(f'version {cible} incomplète dans les empreintes signées')
     tailles = {}
     for n in attendus:
-        chemin = os.path.join(src, n)
+        chemin = os.path.join(src, _nom_publie(n))
         st = os.lstat(chemin) if os.path.lexists(chemin) else None
         if st is None or not stat.S_ISREG(st.st_mode):
-            raise SocleErreur(f'{n} : fichier absent de la source')
+            raise SocleErreur(f'{_nom_publie(n)} : fichier absent de la source')
         tailles[n] = st.st_size
     t = _dossier_copie(sum(tailles.values()))
     os.chmod(t, 0o700)
@@ -4438,7 +4448,7 @@ def _copie_verifiee(src: str, app: str, cible: str, noms: dict, sums: str, sig: 
         for n, h in attendus.items():
             d = hashlib.sha256()
             try:
-                fd = os.open(os.path.join(src, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(os.path.join(src, _nom_publie(n)), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except OSError:
                 raise SocleErreur(f'{n} : fichier absent de la source') from None
             with os.fdopen(fd, 'rb') as f, open(os.path.join(t, n), 'wb') as o:
@@ -4811,7 +4821,7 @@ def reinstaller(dev: str, confirmation=None) -> dict:
                     fo.write(b)
                     reste -= len(b)
         shutil.copyfile(f'{ESP}/socle/{app}_{ver}.efi', f'{t}/{app}_{ver}.efi')
-        shutil.copyfile('/usr/lib/systemd/boot/efi/systemd-bootx64.efi', f'{t}/systemd-bootx64.efi')
+        shutil.copyfile(f'/usr/lib/systemd/boot/efi/{CHARGEUR}', f'{t}/{CHARGEUR}')
         for n in ('SHA256SUMS', 'SHA256SUMS.gpg'):
             if os.path.exists(f'{ESP}/socle/{app}_{ver}.{n}'):
                 shutil.copyfile(f'{ESP}/socle/{app}_{ver}.{n}', f'{t}/{n}')

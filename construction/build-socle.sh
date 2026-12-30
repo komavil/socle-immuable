@@ -10,7 +10,7 @@
 #   socle_<v>_<uuid>.verity.raw   arbre dm-verity, UUID = 128 derniers bits
 #   socle_<v>.efi                 UKI commune (noyau + initramfs + ligne de commande avec l'empreinte du socle)
 #   secours-socle_<v>.efi         installateur-socle_<v>.efi : les deux entrées du menu de l'ISO (dépanner, installer)
-#   systemd-bootx64.efi           chargeur
+#   systemd-bootx64.efi           chargeur (systemd-bootaa64.efi pour arm64)
 #   SHA256SUMS, SHA256SUMS.gpg    empreintes signées par la clé du socle
 # et, pour la construction des applis :
 #   socle.env                     version, niveau de compatibilité, empreinte racine, noyau
@@ -22,7 +22,7 @@
 #                                 un noyau remplacé par une mise à jour Debian quitte les dépôts, ses en-têtes aussi
 #
 # Usage (root, via sudo : la signature se fait sous le compte appelant) :
-#   sudo construction/build-socle.sh <version> --signature <GNUPGHOME> [--cles <dossier>] [--niveau N] [--out <dossier>]
+#   sudo construction/build-socle.sh <version> --signature <GNUPGHOME> [--cles <dossier>] [--niveau N] [--arch amd64|arm64] [--out <dossier>]
 #   sudo construction/build-socle.sh <version> --sans-signature …
 #     --signature       trousseau gpg qui porte la clé privée du socle (hors dépôt) ; phrase de passe demandée au clavier
 #     --phrase-fd N     phrase de passe lue (une ligne) sur le descripteur N au lieu du clavier ; 0 avec sudo, qui ferme les
@@ -30,6 +30,8 @@
 #     --sans-signature  s'arrête avant la signature de SHA256SUMS : candidat de la veille Debian, ou construction dont la
 #                       signature est faite par un autre travail (environnement protégé du dépôt public)
 #     --cles            clés publiques (défaut : cles/) : socle.gpg et <produit>.gpg de chaque produit accepté par ce socle
+#     --arch       amd64 (défaut) ou arm64, sur une machine de cette architecture ; dossier par défaut dist/socle-<v>-arm64 pour arm64.
+#                  Dans une release, les fichiers d'arm64 portent « arm64_ » devant (construction/noms-publies.sh)
 #     --niveau     niveau de compatibilité socle ↔ appli (défaut : celui de construction/niveau)
 # Paquets hôtes : mmdebstrap squashfs-tools gnupg zstd
 set -euo pipefail
@@ -38,7 +40,7 @@ ICI="$(cd "$(dirname "$0")" && pwd)"
 RACINE="$(cd "$ICI/.." && pwd)"
 V="${1:?version attendue (ex. 0.0.1)}"; shift
 [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version x.y.z attendue" >&2; exit 2; }
-SIGN="" SANS=0 PHRASE_FD="" OUT="" CLES="$RACINE/cles" NIVEAU="$(tr -dc '0-9' < "$ICI/niveau")"
+SIGN="" ARCH=amd64 SANS=0 PHRASE_FD="" OUT="" CLES="$RACINE/cles" NIVEAU="$(tr -dc '0-9' < "$ICI/niveau")"
 while [ $# -gt 0 ]; do
   case "$1" in
     --signature) SIGN="$2"; shift 2 ;;
@@ -46,10 +48,18 @@ while [ $# -gt 0 ]; do
     --phrase-fd) PHRASE_FD="$2"; shift 2 ;;
     --cles) CLES="$2"; shift 2 ;;
     --niveau) NIVEAU="$2"; shift 2 ;;
+    --arch) ARCH="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     *) echo "option inconnue : $1" >&2; exit 2 ;;
   esac
 done
+# nom Debian de l'architecture (--arch) ; la construction est native : chroot, ukify et initramfs exécutent les programmes de l'image
+case "$ARCH" in
+  amd64) MACHINE=x86_64; ARCH_SYSTEMD=x86-64; EFI_ARCH=x64 ;;
+  arm64) MACHINE=aarch64; ARCH_SYSTEMD=arm64; EFI_ARCH=aa64 ;;
+  *) echo "--arch amd64 | arm64 attendu" >&2; exit 2 ;;
+esac
+[ "$(uname -m)" = "$MACHINE" ] || { echo "--arch $ARCH : à construire sur une machine $MACHINE (celle-ci : $(uname -m))" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "à lancer en root (sudo)" >&2; exit 1; }
 [ -n "${SUDO_USER:-}" ] || { echo "lancer par sudo (signature sous le compte appelant)" >&2; exit 1; }
 [ "$SANS" = 1 ] || [ -d "$SIGN" ] || { echo "--signature <GNUPGHOME> requis (clé du socle, hors dépôt)" >&2; exit 2; }
@@ -87,7 +97,8 @@ for c in mmdebstrap mksquashfs gpg gpgv zstd; do
   command -v "$c" >/dev/null || { echo "$c absent (voir les paquets hôtes en tête du script)" >&2; exit 1; }
 done
 [ "$SANS" = 1 ] || grep -q "^## socle $V" "$RACINE/CHANGELOG.md" || { echo "CHANGELOG.md : section « ## socle $V » absente" >&2; exit 2; }
-OUT="${OUT:-$RACINE/dist/socle-$V}"
+[ "$ARCH" = amd64 ] && SUFFIXE="" || SUFFIXE="-$ARCH"
+OUT="${OUT:-$RACINE/dist/socle-$V$SUFFIXE}"
 BUILD="${SOCLE_BUILD_DIR:-/var/tmp/socle-build}"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$RACINE" log -1 --format=%ct 2>/dev/null || date +%s)}"
 COMMIT="$(git -C "$RACINE" rev-parse --short=12 HEAD 2>/dev/null)" || { echo "dépôt git requis (provenance de l'image)" >&2; exit 2; }
@@ -140,7 +151,7 @@ echo "== système (mmdebstrap, Debian 13)"
 #     iputils-arping, gir1.2-glib-2.0 ; services de lvm2 désactivés, un produit qui s'en sert les active
 #   libgomp1 : son paquet source (gcc-14) est déjà ici par libstdc++6, une image d'appli ne pourrait pas l'apporter
 #   systemd-timesyncd et chrony s'excluent : l'heure est réglée par systemd-timesyncd dans tous les produits
-PAQUETS="linux-image-amd64,systemd-sysv,systemd-resolved,udev,dbus,open-vm-tools,python3,python3-fastapi,\
+PAQUETS="linux-image-$ARCH,systemd-sysv,systemd-resolved,udev,dbus,open-vm-tools,python3,python3-fastapi,\
 python3-uvicorn,python3-httptools,python3-uvloop,python3-websockets,python3-pydantic,python3-cryptography,\
 python3-yaml,ca-certificates,nftables,iproute2,iputils-ping,less,nano,util-linux,e2fsprogs,\
 initramfs-tools,zstd,passwd,systemd-timesyncd,sqlite3,openssl,curl,sudo,login,rsyslog,kmod,cryptsetup-bin,\
@@ -150,7 +161,9 @@ gir1.2-glib-2.0,libgomp1,plymouth,openssh-server"
 # micrologiciels non libres Debian (section non-free-firmware) pour le matériel physique, et microcode CPU ; licences
 # gardées dans /usr/share/doc/<paquet>/copyright (contrôlées en fin de construction)
 FW_PAQUETS="firmware-linux-free firmware-realtek firmware-bnx2 firmware-bnx2x firmware-qlogic firmware-misc-nonfree \
-firmware-intel-misc intel-microcode amd64-microcode"
+firmware-intel-misc"
+# microcode précoce : processeurs x86 seulement (sur arm64, il est livré par le microprogramme de la machine)
+[ "$ARCH" != amd64 ] || FW_PAQUETS="$FW_PAQUETS intel-microcode amd64-microcode"
 PAQUETS="$PAQUETS,$(echo $FW_PAQUETS | tr ' ' ',')"
 # paquets Debian refaits sans une dépendance inutile : python3-qrcode tire Pillow (et 21 bibliothèques d'images) pour ses seules
 # sorties PNG ; le socle et les applis ne produisent que des QR codes SVG. Une appli qui traite des images apporte Pillow
@@ -209,8 +222,8 @@ ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime
 CHROOT
 
 echo "== socle"
-printf 'SOCLE_SOCLE_VERSION=%s\nSOCLE_NIVEAU=%s\nSOCLE_COMMIT=%s\nSOCLE_DEPOT=%s\nSOCLE_CMDLINE=""\n' "$V" "$NIVEAU" "$COMMIT" \
-  "${SOCLE_DEPOT:-komavil/socle-immuable-debian}" > "$W/socle.conf"
+printf 'SOCLE_SOCLE_VERSION=%s\nSOCLE_NIVEAU=%s\nSOCLE_COMMIT=%s\nSOCLE_ARCHITECTURE=%s\nSOCLE_DEPOT=%s\nSOCLE_CMDLINE=""\n' "$V" "$NIVEAU" "$COMMIT" \
+  "$ARCH_SYSTEMD" "${SOCLE_DEPOT:-komavil/socle-immuable-debian}" > "$W/socle.conf"
 # pas de « lockdown= » dans la ligne de commande commune : le noyau verrouillé refuse les modules non signés, donc ceux
 # d'une appli (ZFS, mhVTL). L'initramfs verrouille le noyau une fois l'image de l'appli connue (couche_verrouiller)
 "$ICI/integrer.sh" --socle "$R" "$W/socle.conf" "$CLES"
@@ -222,6 +235,7 @@ for P in $(dpkg-query -W -f '${Package}\n' 'linux-image-[0-9]*'); do
 done
 # microcode précoce des deux fabricants dans l'initramfs, donc dans l'UKI, quel que soit le processeur de la machine de
 # construction : en mode « auto » (défaut), le crochet amd64-microcode n'ajoute rien si elle n'est pas AMD
+if [ "$(dpkg --print-architecture)" = amd64 ]; then
 sed -i 's/^#\?AMD64UCODE_INITRAMFS=.*/AMD64UCODE_INITRAMFS=early/' /etc/default/amd64-microcode
 grep -qx 'AMD64UCODE_INITRAMFS=early' /etc/default/amd64-microcode || echo 'AMD64UCODE_INITRAMFS=early' >> /etc/default/amd64-microcode
 sed -i 's/^#\?IUCODE_TOOL_INITRAMFS=.*/IUCODE_TOOL_INITRAMFS=early/' /etc/default/intel-microcode
@@ -229,6 +243,9 @@ grep -qx 'IUCODE_TOOL_INITRAMFS=early' /etc/default/intel-microcode || echo 'IUC
 update-initramfs -u -k "$KVER"
 lsinitramfs "/boot/initrd.img-$KVER" | grep -E '(^|/)kernel/x86/microcode/GenuineIntel.bin$'
 lsinitramfs "/boot/initrd.img-$KVER" | grep -E '(^|/)kernel/x86/microcode/AuthenticAMD.bin$'
+else
+  update-initramfs -u -k "$KVER"
+fi
 apt-get purge -y unattended-upgrades 2>/dev/null || true
 rm -f /etc/kernel/postinst.d/zz-systemd-boot /etc/kernel/postrm.d/zz-systemd-boot
 apt-get clean
@@ -246,7 +263,7 @@ echo "== code Python du socle compilé"
 echo "== contrôles bloquants de l'image"
 IMAGES="$(chroot "$R" dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' | grep -E '^ii +(python3-pil|libdeflate0|libfreetype6|libfribidi0|libgraphite2-3|libharfbuzz0b|libimagequant0|libjbig0|libjpeg62-turbo|liblcms2-2|liblerc4|libopenjp2-7|libraqm0|libsharpyuv0|libtiff6|libwebp.*|libxau6|libxcb1|libxdmcp6)$' || true)"
 [ -z "$IMAGES" ] || { echo "bibliothèques d'images revenues dans le socle : $IMAGES" >&2; exit 1; }
-RESTE="$(chroot "$R" dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' | grep -E '^ii +((unattended-upgrades|gcc|g\+\+|cpp|binutils|make|dpkg-dev|libc6-dev|linux-libc-dev|dkms|build-essential|python3-pip|python3-dev|docker\.io|docker-ce|containerd|podman)(-[0-9.]+)?(-x86-64-linux-gnu)?|linux-headers(-.*)?)$' || true)"
+RESTE="$(chroot "$R" dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' | grep -E '^ii +((unattended-upgrades|gcc|g\+\+|cpp|binutils|make|dpkg-dev|libc6-dev|linux-libc-dev|dkms|build-essential|python3-pip|python3-dev|docker\.io|docker-ce|containerd|podman)(-[0-9.]+)?(-(x86-64|aarch64)-linux-gnu)?|linux-headers(-.*)?)$' || true)"
 [ -z "$RESTE" ] || { echo "paquets interdits dans l'image : $RESTE" >&2; exit 1; }
 for f in /usr/libexec/gcc /usr/bin/gcc /usr/bin/cc /usr/bin/as /usr/bin/ld /usr/include/stdio.h \
          /usr/bin/docker /usr/bin/dockerd /usr/lib/socle-immuable/app.conf /etc/hostname; do

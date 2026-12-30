@@ -32,11 +32,12 @@
 #                                               que le démarrage vérifie
 #       OUT/couche.env, OUT/paquets-<app>-<v>.txt, OUT/garde-fou-<app>-<v>.json
 #   construire-couche.sh demonter --travail W
+# --arch amd64|arm64 (facultatif, monter et finir) : refus si le socle donné est d'une autre architecture ; construction native seulement.
 # Root requis (mount, chroot). Paquets hôtes : squashfs-tools zstd python3.
 set -euo pipefail
 ICI="$(cd "$(dirname "$0")" && pwd)"
 ETAPE="${1:-}"; shift || true
-DSOCLE="" W="" APP="" LABEL="" VER="" OUT="" REPRIS="" CLE="" SMIN="" SMAX="" KSV="" PREC="" DEPUIS=""
+DSOCLE="" W="" ARCH="" APP="" LABEL="" VER="" OUT="" REPRIS="" CLE="" SMIN="" SMAX="" KSV="" PREC="" DEPUIS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --socle) DSOCLE="$2"; shift 2 ;;
@@ -52,6 +53,7 @@ while [ $# -gt 0 ]; do
     --ksocle) KSV="$2"; shift 2 ;;
     --socle-precedent) PREC="$2"; shift 2 ;;
     --depuis) DEPUIS="$2"; shift 2 ;;
+    --arch) ARCH="$2"; shift 2 ;;
     *) echo "option inconnue : $1" >&2; exit 2 ;;
   esac
 done
@@ -75,6 +77,17 @@ demonter() {
   return 0
 }
 
+# architecture : celle du socle (ARCH de socle.env, absente : amd64), construction native ; --arch, facultatif, doit dire la même
+arch_socle() {
+  local a; a="$(val ARCH "$1/socle.env")"; a="${a:-amd64}"
+  [ -z "$ARCH" ] || [ "$ARCH" = "$a" ] || { echo "--arch $ARCH : le socle $1 est en $a" >&2; exit 2; }
+  case "$a:$(uname -m)" in
+    amd64:x86_64) ARCH_SYSTEMD=x86-64 ;;
+    arm64:aarch64) ARCH_SYSTEMD=arm64 ;;
+    *) echo "socle $a : à construire sur une machine de cette architecture (celle-ci : $(uname -m))" >&2; exit 2 ;;
+  esac
+}
+
 image_socle() {   # $1 = dossier des fichiers publiés d'un socle → I_SV, I_IMG (empreinte contrôlée, signature si --cle-socle)
   local img
   [ -f "$1/socle.env" ] || { echo "$1 : socle.env absent" >&2; exit 2; }
@@ -92,6 +105,7 @@ image_socle() {   # $1 = dossier des fichiers publiés d'un socle → I_SV, I_IM
   # version, niveau et noyau repris dans le manifeste de l'appli
   (cd "$1" && grep ' socle\.env$' SHA256SUMS | sha256sum -c - >/dev/null) \
     || { echo "socle.env du socle $I_SV : absent de SHA256SUMS ou différent" >&2; exit 1; }
+  arch_socle "$1"
 }
 
 if [ "$ETAPE" = monter ]; then
@@ -164,6 +178,7 @@ if [ "$ETAPE" = modules ]; then
 fi
 
 if [ "$ETAPE" = finir ]; then
+  arch_socle "$W"
   X='^[0-9]+\.[0-9]+\.[0-9]+$' XA='^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc))?$'
   [[ "$APP" =~ ^[a-z][a-z0-9-]{0,15}$ ]] && [ "$APP" != socle ] || { echo "--app invalide" >&2; exit 2; }
   [[ "$LABEL" =~ ^[A-Z][A-Z0-9]{0,9}$ ]] || { echo "--label invalide" >&2; exit 2; }
@@ -199,8 +214,8 @@ if [ "$ETAPE" = finir ]; then
   demonter
   # format des extensions système de systemd (os-release(5), systemd-sysext(8)) : même ID et même SYSEXT_LEVEL que le socle
   install -d "$W/haut/usr/lib/extension-release.d" "$W/haut/usr/lib/socle-immuable/couches"
-  printf 'ID=%s\nSYSEXT_ID=%s\nSYSEXT_VERSION_ID=%s\nSYSEXT_LEVEL=%s\nARCHITECTURE=x86-64\nSYSEXT_SCOPE=system\n' \
-    "$(val ID "$W/socle/usr/lib/os-release")" "$APP" "$VER" "$NIV" > "$W/haut/usr/lib/extension-release.d/extension-release.$APP"
+  printf 'ID=%s\nSYSEXT_ID=%s\nSYSEXT_VERSION_ID=%s\nSYSEXT_LEVEL=%s\nARCHITECTURE=%s\nSYSEXT_SCOPE=system\n' \
+    "$(val ID "$W/socle/usr/lib/os-release")" "$APP" "$VER" "$NIV" "$ARCH_SYSTEMD" > "$W/haut/usr/lib/extension-release.d/extension-release.$APP"
   NIVEAUX_REPRIS=()
   if [ -n "$PREC" ]; then
     mount -t squashfs -o loop,ro "$I_IMG" "$W/precedent"
@@ -241,7 +256,7 @@ if [ "$ETAPE" = finir ]; then
     echo "VERSION=$VER"
     echo "KSOCLE=$KSV"
     echo "ROOTHASH=$RH"
-    echo "ARCHITECTURE=x86-64"
+    echo "ARCHITECTURE=$ARCH_SYSTEMD"
     echo "SOCLE_MIN=$SMIN"
     echo "SOCLE_MAX=$SMAX"
     { echo "$NIV"; [ -z "$PREC" ] || val NIVEAU "$PREC/socle.env"; } | sort -un | sed 's/^/SYSEXT_LEVEL=/'
@@ -253,8 +268,8 @@ if [ "$ETAPE" = finir ]; then
   if grep -qv '^[A-Z_]\{1,32\}=[A-Za-z0-9._+:/-]*$' "$OUT/${APP}_${VER}.manifeste"; then
     echo "manifeste mal formé" >&2; cat "$OUT/${APP}_${VER}.manifeste" >&2; exit 1
   fi
-  printf 'APP=%s\nLABEL=%s\nVERSION=%s\nKSOCLE=%s\nROOTHASH=%s\nNIVEAU=%s\nSOCLE=%s\nIMAGE_OCTETS=%s\nDUREE_S=%s\n' "$APP" "$LABEL" \
-    "$VER" "$KSV" "$RH" "$NIV" "$SV" "$OCTETS" "$(( $(date +%s) - $(cat "$W/debut") ))" > "$OUT/couche.env"
+  printf 'APP=%s\nLABEL=%s\nARCH=%s\nVERSION=%s\nKSOCLE=%s\nROOTHASH=%s\nNIVEAU=%s\nSOCLE=%s\nIMAGE_OCTETS=%s\nDUREE_S=%s\n' "$APP" "$LABEL" \
+    "$([ "$ARCH_SYSTEMD" = arm64 ] && echo arm64 || echo amd64)" "$VER" "$KSV" "$RH" "$NIV" "$SV" "$OCTETS" "$(( $(date +%s) - $(cat "$W/debut") ))" > "$OUT/couche.env"
   chmod 0644 "$OUT"/*.appli.raw "$OUT"/*.appli-verity.raw "$OUT"/*.manifeste
   umount "$W/socle"
   echo "image $APP $VER (ksocle $KSV, socle $SV, niveau $NIV) : empreinte racine $RH, $OCTETS octets"

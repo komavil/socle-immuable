@@ -41,10 +41,13 @@ VER_RE = re.compile(r'^(0|[1-9]\d{0,3})(\.(0|[1-9]\d{0,3})){2}$')               
 SUFFIXES = ('alpha', 'beta', 'rc')                    # appli : 0.0.1-alpha < 0.0.1-beta < 0.0.1-rc < 0.0.1
 VER_APPLI_RE = re.compile(VER_RE.pattern[:-1] + r'(-(alpha|beta|rc))?$')
 FORMES = {'socle': VER_RE, 'appli': VER_APPLI_RE}
-T_USR = '8484680C-9521-48C6-9C11-B0720656F69E'
-T_USR_VERITY = '77FF5F63-E7B6-4633-ACF4-1565B864C0E6'
+# Architecture de la machine, au nom que systemd lui donne (extension-release, types de partition). Une image d'une autre architecture est
+# refusée partout : manifeste signé de l'appli, liste signée des paires, socle.conf de l'image du socle.
+ARCH = 'arm64' if os.uname().machine == 'aarch64' else 'x86-64'
+# types de partition (UAPI Discoverable Partitions Specification) : « usr » et « usr-verity » de l'architecture
+T_USR, T_USR_VERITY = {'x86-64': ('8484680C-9521-48C6-9C11-B0720656F69E', '77FF5F63-E7B6-4633-ACF4-1565B864C0E6'),
+                       'arm64': ('B0E01050-EE5F-4390-949A-9101B17104E9', '6E11A4E7-FBCA-4DED-B9E9-E1A512BB664E')}[ARCH]
 VIDE = '_appli_vide'                        # nom des partitions d'un emplacement libre de l'appli
-ARCH = 'x86-64'
 SOCLE_BAS = '/run/socle/lower'              # image du socle en service, montée par l'initramfs
 
 
@@ -80,7 +83,8 @@ def socle_info(racine: str | None = None) -> dict:
     except OSError:
         noyaux = []
     return {'version': osr.get('IMAGE_VERSION', ''), 'niveau': osr.get('SYSEXT_LEVEL', ''),
-            'noyau': noyaux[-1] if noyaux else '', 'racine': racine}
+            'noyau': noyaux[-1] if noyaux else '', 'racine': racine,
+            'arch': _conf(f'{racine}/usr/lib/socle-immuable/socle.conf').get('SOCLE_ARCHITECTURE') or 'x86-64'}       # absent : avant l'arm64
 
 
 def actif_lire() -> str:
@@ -247,6 +251,8 @@ def compatible_versions(m: dict, socle: dict) -> str | None:
                 f'({sv}) est de niveau {socle.get("niveau") or "?"}')
     if m.get('ARCHITECTURE') != ARCH:
         return f'version incompatible : image pour l\'architecture {m.get("ARCHITECTURE") or "?"}, cette machine est {ARCH}'
+    if socle.get('arch', ARCH) != ARCH:
+        return f'version incompatible : socle pour l\'architecture {socle["arch"]}, cette machine est {ARCH}'
     smin, smax = m.get('SOCLE_MIN', ''), m.get('SOCLE_MAX', '')
     if not VER_RE.fullmatch(smin) or not VER_RE.fullmatch(smax) or not VER_RE.fullmatch(sv):
         return 'manifeste sans plage de versions du socle (SOCLE_MIN, SOCLE_MAX)'
@@ -531,13 +537,19 @@ def _url_ok(src: str):
         raise S.SocleErreur('source : URL https ou dossier local')
 
 
+def publie(n: str) -> str:
+    """Nom d'un fichier de mise à jour dans une source (release, miroir, fichiers envoyés) : les deux architectures y sont ensemble, celui
+    d'arm64 porte « arm64_ » devant ; amd64 garde les noms d'avant. Sur la machine, un seul nom, sans préfixe."""
+    return f'arm64_{n}' if ARCH == 'arm64' else n
+
+
 DELAI_FICHIER = 3600                                   # durée maximale de copie d'un fichier (s)
 
 
 def _prendre(src: str, n: str, dest: str, maxi: int) -> str:
     """Un fichier de la source (dossier local ou URL https) copié dans dest (dossier de root), taille bornée ; jamais
     un lien symbolique ni un fichier spécial."""
-    cible = os.path.join(dest, n)
+    cible, n = os.path.join(dest, n), publie(n)
     if src.startswith('/'):
         try:
             fd = os.open(os.path.join(src, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -567,6 +579,7 @@ def _court(ex) -> str:
 
 def _taille(src: str, n: str, maxi: int) -> int:
     """Taille annoncée d'un fichier de la source (place à prévoir), bornée ; à défaut la place maximale."""
+    n = publie(n)
     try:
         if src.startswith('/'):
             t = os.lstat(os.path.join(src, n)).st_size
@@ -588,6 +601,7 @@ def _taille(src: str, n: str, maxi: int) -> int:
 #   PAIRES=1 / APP=<produit> / SERIE=<entier croissant> / COURANTE=<socle>:<appli>
 #   DATE=<AAAA-MM-JJTHH:MM:SSZ>           date de la liste, donc signée avec elle : un miroir figé sert une liste valide mais
 #                                         ancienne, que rien d'autre ne distingue de la dernière (revue A-4)
+#   ARCHITECTURE=<x86-64|arm64>           absente : x86-64 ; une liste par architecture, chacune sa série
 #   PAIRE=<socle>:<appli>                 une ligne par paire validée, dans l'ordre
 #   SOCLE=<version>:<noyau>:<niveau>      une ligne par socle de la liste : chemin calculé sans télécharger le socle
 ANCIEN_JOURS = 90            # liste plus vieille : signalée (l'éditeur redate la sienne au moins une fois par mois)
@@ -640,6 +654,8 @@ def paires_analyser(texte: str, attendu: str) -> dict:
             d.setdefault(k, v)
     if d.get('PAIRES') != '1' or d.get('APP') != attendu or not re.fullmatch(r'\d{1,9}', d.get('SERIE', '')):
         raise S.SocleErreur(f'liste des paires validées : elle n\'est pas celle de « {attendu} »')
+    if d.get('ARCHITECTURE', 'x86-64') != ARCH:
+        raise S.SocleErreur(f'liste des paires validées : pour l\'architecture {d["ARCHITECTURE"] if "ARCHITECTURE" in d else "x86-64"}, cette machine est {ARCH}')
     courante = tuple(d.get('COURANTE', '').split(':'))
     for p in paires + [courante]:
         if len(p) != 2 or not VER_RE.fullmatch(p[0]) or not VER_APPLI_RE.fullmatch(p[1]):

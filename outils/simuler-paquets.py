@@ -42,7 +42,8 @@ def paquets_du_socle(texte: str) -> list[str]:
     m = re.search(r'^PAQUETS="(linux-image.*?)"', texte, re.S | re.M)
     if not m:
         raise Erreur('liste PAQUETS introuvable dans build-socle.sh')
-    return [p for p in m.group(1).replace('\\\n', '').split(',') if p]
+    # les noms et les dépendances ne diffèrent d'une architecture à l'autre que par le noyau : la simulation lit l'index amd64
+    return [p for p in m.group(1).replace('\\\n', '').replace('$ARCH', 'amd64').split(',') if p]
 
 
 def paquets_refaits(texte: str) -> dict:

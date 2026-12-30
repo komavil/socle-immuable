@@ -35,7 +35,7 @@
 COUCHE_GPGV="${COUCHE_GPGV:-gpgv}"
 COUCHE_VERITYSETUP="${COUCHE_VERITYSETUP:-veritysetup}"
 COUCHE_BLKID="${COUCHE_BLKID:-blkid}"
-COUCHE_ARCH="${COUCHE_ARCH:-x86-64}"
+[ -n "${COUCHE_ARCH:-}" ] || case "$(uname -m)" in aarch64) COUCHE_ARCH=arm64 ;; *) COUCHE_ARCH=x86-64 ;; esac
 COUCHE_FICHIERS="${COUCHE_FICHIERS:-}"
 
 couche_val()

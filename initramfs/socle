@@ -66,6 +66,7 @@ socle_log()
 {
 	# rien à l'écran quand tout va bien ; port série s'il existe (console d'un hyperviseur redirigée vers un fichier)
 	{ echo "socle : $*" > /dev/ttyS0; } 2>/dev/null
+	[ ! -c /dev/ttyAMA0 ] || { echo "socle : $*" > /dev/ttyAMA0; } 2>/dev/null
 	echo "$*" >> "$SOCLE/journal-initramfs"
 }
 
