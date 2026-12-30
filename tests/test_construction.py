@@ -20,11 +20,15 @@ def lancer(s, *a):
     return subprocess.run(['bash', str(ICI / s), *map(str, a)], capture_output=True, text=True)
 
 
-def test_version_invalide_ou_sans_root_refusee():
+def test_version_invalide_ou_sans_root_refusee(tmp_path):
     r = lancer('construction/build-socle.sh', '1.0')
     assert r.returncode == 2 and 'x.y.z' in r.stderr
-    r = lancer('construction/build-socle.sh', '0.0.1', '--sans-signature')
-    assert r.returncode != 0 and ('root' if os.geteuid() else 'sudo') in r.stderr
+    # `id` factice : le refus est essayé même en root, sans jamais lancer une vraie construction
+    (tmp_path / 'id').write_text('#!/bin/sh\necho 1000\n')
+    (tmp_path / 'id').chmod(0o755)
+    r = subprocess.run(['bash', str(ICI / 'construction/build-socle.sh'), '0.0.1', '--sans-signature'], capture_output=True, text=True,
+                       env=os.environ | {'PATH': f'{tmp_path}:{os.environ["PATH"]}'})
+    assert r.returncode == 1 and 'root' in r.stderr
 
 
 def test_assembler_factorise_et_controle_avant_dassembler():
