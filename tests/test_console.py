@@ -890,6 +890,19 @@ def test_accueil_montre_les_lignes_de_lappli(socle, monkeypatch, tmp_path):
     assert 'Code de premier accès : AAAA-BBBB' in vu and 'First access code : AAAA-BBBB' in vu and 'https://192.0.2.20/' in vu
 
 
+def test_accueil_reinitialisation_inachevee(socle, monkeypatch):
+    """Interface fermée : ni adresse à ouvrir, ni « En service »."""
+    monkeypatch.setattr(socle, 'adresses_web', lambda: ['https://192.0.2.20/'])
+    monkeypatch.setattr(socle, 'accueil_appli', lambda langue: [])
+    monkeypatch.setattr(socle._etapes(), 'demarrage', lambda s: {'code': '06', 'part': 1.0, 'echec': None, 'attend': []})
+    monkeypatch.setattr(socle._acces(), 'reinit_en_attente', lambda: True)
+    _, c = console(socle, ['ENTREE'])
+    c.langue = 'fr'
+    assert c.accueil() is True
+    vu = c.e.texte()
+    assert 'Application fermée' in vu and 'Réinitialisation inachevée' in vu and 'https://' not in vu and 'En service' not in vu
+
+
 @pytest.mark.parametrize('contenu', ['', '[]', '{', '{"fr": 3}', '{"fr": [["a"], [1, 2], "x", ["", "v"]]}', '[' * 60000])
 def test_accueil_illisible_sans_erreur(socle, monkeypatch, tmp_path, contenu):
     f = tmp_path / 'accueil.json'

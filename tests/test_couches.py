@@ -1270,6 +1270,9 @@ def test_garde_fou_ordre_de_la_configuration(tmp_path, gf, ou):
     conf = '[Unit]\nAfter=local-fs.target {}\nBefore=network-pre.target\n[Service]\nExecStart=/usr/sbin/kyslog-ctl socle-config\n'
     (d / 'kyslog-socle-config.service').write_text(conf.format('socle-config-choix.service'))
     (d / 'kyslog.service').write_text('[Unit]\nAfter=network.target socle-config-arret.service\n[Service]\nExecStart=/x\n')
+    for x in ('x', 'usr/sbin/kyslog-ctl'):
+        (haut / x).parent.mkdir(parents=True, exist_ok=True)
+        (haut / x).write_text('#!/bin/sh\n')
     assert gf.controler(str(haut), str(bas), [])['ok']
     (d / 'kyslog-socle-config.service').write_text(conf.format(''))
     (d / 'kyslog.service').write_text('[Unit]\nAfter=network.target\n# After=socle-config-arret.service\n[Service]\nExecStart=/x\n')
@@ -1282,6 +1285,26 @@ def test_garde_fou_ordre_de_la_configuration(tmp_path, gf, ou):
     (images / 'accueil.png').unlink()
     r = gf.controler(str(haut), str(bas), [])['refus']
     assert any('SOCLE_COMPTE_MAINTENANCE' in x for x in r) and any('accueil.png absent' in x for x in r)
+
+
+def test_garde_fou_chemin_d_unite_absent_refuse(tmp_path, gf):
+    """kbmc 0.0.1-alpha : ExecPaths=/usr/sbin/arping, absent de l'image, et un service relancé sans fin (226/NAMESPACE)."""
+    bas, haut = arbres(tmp_path)
+    (bas / 'bin').symlink_to('usr/bin')
+    d = haut / 'usr/lib/systemd/system'
+    d.mkdir(parents=True)
+    u = d / 'kbmc.service'
+    bon = ('[Service]\nExecStartPre=-/absent\nExecStart=+/bin/outil --config /etc/absent.json\nNoExecPaths=/\nExecPaths=/usr/bin/outil \\\n'
+           '  -/usr/sbin/arping\nReadWritePaths=/var/lib/kbmc /run/kbmc\nBindReadOnlyPaths=/etc/issue:/etc/autre\nExecStop=\n')
+    u.write_text(bon)
+    assert gf.refus_chemins(str(haut), str(bas)) == [] and gf.controler(str(haut), str(bas), [])['ok']
+    u.write_text(bon.replace('-/usr/sbin/arping', '/usr/sbin/arping'))
+    r = gf.controler(str(haut), str(bas), [])['refus']
+    assert len(r) == 1 and 'ExecPaths cite /usr/sbin/arping' in r[0]
+    u.write_text(bon)
+    (d / 'kbmc.service.d').mkdir()
+    (d / 'kbmc.service.d/x.conf').write_text('[Service]\nExecStart=\nExecStart=/usr/bin/absent\n')     # fragment lu aussi
+    assert ['kbmc.service.d/x.conf : ExecStart cite /usr/bin/absent' in x for x in gf.refus_chemins(str(haut), str(bas))] == [True]
 
 
 def test_garde_fou_fichier_du_socle_modifie_refuse(tmp_path, gf):

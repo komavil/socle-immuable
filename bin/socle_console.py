@@ -53,6 +53,7 @@ T = {
     'bouton': ('Entrée : administrer', 'Enter: administer'),
     'autre': ('L : English    K : clavier {k}', 'L: français    K: {k} keyboard'),
     'en_service': ('En service', 'In service'),
+    'fermee': ('Application fermée', 'Application closed'),
     'demarre': ('Démarrage en cours : {v}', 'Starting: {v}'),
     'bloque': ('Étape en cours depuis plus de {s} s : {v}', 'This step has been running for more than {s} s: {v}'),
     'attend': ('En attente : {v}', 'Waiting for: {v}'),
@@ -181,6 +182,10 @@ T = {
     'reinit_perdu_donnees': ('Effacées aussi : TOUTES les données de l\'application sur cette machine.', 'Also erased: ALL application data on this machine.'),
     'reinit_suite': ('La configuration est sauvegardée, puis la machine redémarre sur la première mise en service. Les disques de stockage ne sont pas touchés.',
                      'The configuration is backed up, then the machine restarts on the initial setup. Storage disks are not touched.'),
+    'reinit_illisible': ('Configuration illisible : elle ne sera pas sauvegardée.', 'Configuration unreadable: it will not be backed up.'),
+    'reinit_illisible_root': ('Configuration illisible : seul root peut tout effacer sans la sauvegarder.',
+                              'Configuration unreadable: only root can erase everything without a backup.'),
+    'reinit_inachevee': ('Réinitialisation inachevée', 'Reset not finished'),
     'reinit_mdp_q': ('Votre mot de passe : ', 'Your password: '),
     'reinit_lance': ('Réinitialisation : la machine redémarre…', 'Reset: the machine is restarting…'),
     'reset': ('RÉINITIALISER L\'ACCÈS ADMINISTRATEUR', 'RESET ADMINISTRATOR ACCESS'),
@@ -560,10 +565,12 @@ class Console:
             if p:
                 self.e.progression(p)
             else:
-                urls = self.s.adresses_web()
+                fermee = self.s._acces().reinit_en_attente()          # réinitialisation pas finie : l'interface n'existe pas
+                urls = [] if fermee else self.s.adresses_web()
                 self.e.accueil({'app': self.s.app_conf().get('SOCLE_APP', '?'), 'version': self.s.version_app(),
-                                'invite': self.t('invite' if urls else 'sans_adresse'), 'urls': urls, 'machine': (self.t('nom_machine'), self.hote()),
+                                'invite': self.t('fermee' if fermee else 'invite' if urls else 'sans_adresse'), 'urls': urls, 'machine': (self.t('nom_machine'), self.hote()),
                                 'etat': ([('erreur', self.panne['en' if self.langue == 'en' else 'fr'])] if self.panne else []) +
+                                ([('erreur', self.t('reinit_inachevee'))] if fermee else []) +
                                 [('attention', b.lstrip('!')) for b in self._bandeaux()] or [('ok', self.t('en_service'))],
                                 'lignes': self.s.accueil_appli(self.langue),   # seul endroit où lire le code de premier accès
                                 'bouton': self.t('bouton'), 'autre': self.t('autre', k=self.clavier.upper())})
@@ -963,7 +970,19 @@ class Console:
         if (self.saisir(self.t('nom_confirme_q', h=h)) or '').strip() != h:
             self.message(self.t('reinit'), [self.t('annule')])
             return
-        s._acces().reinitialiser(choix, self.qui, s.CONSOLE)
+        a = s._acces()
+        try:
+            a.reinitialiser(choix, self.qui, s.CONSOLE)
+        except a.ConfigIllisible as x:
+            if self.compte != 'root':
+                self.message(self.t('reinit'), ['!' + self.t('reinit_illisible_root')])
+                return
+            self.e.page(self.t('reinit'), ['!' + self.t('reinit_illisible'), '!' + self.t('reinit_perdu_donnees'), '', self._dit(str(x))])
+            nom = (self.saisir(self.t('nom_confirme_q', h=h)) or '').strip()
+            if nom != h:
+                self.message(self.t('reinit'), [self.t('annule')])
+                return
+            a.reinitialiser(choix, self.qui, s.CONSOLE, sans_sauvegarde=nom)
         self.e.page(self.t('reinit'), [self.t('reinit_lance')])
         for _ in range(10):
             time.sleep(60)

@@ -68,7 +68,8 @@ for i in 0 1 2; do
   { grep -rlF --include='*.conf' --include='extension-release.*' --include=main.py --include=VERSION --include=issue "$PREC" \
       "$T/couche/usr/lib/$APP" "$T/couche/usr/lib/socle-immuable" "$T/couche/usr/lib/extension-release.d" "$T/couche/etc" || true
     grep -lF "$PREC" "$T/couche/usr/lib/python3/dist-packages/$APP/__init__.py" 2>/dev/null || true; } > "$T/fichiers"   # paquet Debian (kstore)
-  while read -r f; do sed -i "s/${PREC//./\\.}/$V/g" "$f"; done < "$T/fichiers"
+  # .pyc figé (figer_pyc.py) : Python ne regarderait pas la source modifiée
+  while read -r f; do sed -i "s/${PREC//./\\.}/$V/g" "$f"; rm -f "${f%/*}/__pycache__/$(basename "$f" .py)".*.pyc; done < "$T/fichiers"
   PREC="$V"
   rm -f "$D"/*
   mksquashfs "$T/couche" "$D/c.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 128K -no-progress -quiet

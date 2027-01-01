@@ -818,7 +818,7 @@ def _plan(source: str | None) -> dict:
         return {'liste': liste, 'cible': liste['courante'], 'depart': depart, 'etapes': etapes,
                 'fichiers': {x: open(f'{t}/{x}', 'rb').read() for x in (f'{n}.paires', f'{n}.paires.sig')}}
     finally:
-        shutil.rmtree(t, ignore_errors=True)
+        S.effacer_dossier(t)
 
 
 def maj_verifier(source: str | None) -> dict:
@@ -979,7 +979,7 @@ def _ecrire_appli(src: str, cible: str, liste: dict | None = None) -> dict:
     finally:
         for d in (t0, t):
             if d:
-                shutil.rmtree(d, ignore_errors=True)
+                S.effacer_dossier(d)
     S.journal(f'mise à jour : {n} {cible} écrite, essayée au prochain démarrage (retour automatique si échec)')
     return {'resultat': 'écrite', 'couche': 'appli', 'nom': n, 'version': cible, 'redemarrage_requis': True}
 
@@ -1001,7 +1001,7 @@ def _telecharger_socle(src: str, cible: str, noms: dict, sums: str, sig: str) ->
         shutil.copyfile(sums, f'{t}/SHA256SUMS')
         shutil.copyfile(sig, f'{t}/SHA256SUMS.gpg')
     except BaseException:
-        shutil.rmtree(t, ignore_errors=True)
+        S.effacer_dossier(t)
         raise
     return t
 
@@ -1068,7 +1068,7 @@ def _ecrire_socle(src: str, cible: str) -> dict:
         S.journal(f'mise à jour : écriture du socle {cible} dans l\'emplacement libre')
         p = S._sysupdate(defs, 'update', cible)
         if p.returncode != 0:
-            raise S.SocleErreur(f'systemd-sysupdate : {p.stderr.strip()[-800:]}')
+            raise S.SocleErreur(f'systemd-sysupdate : {S.raison(p, 800)}')
         _ecrire_esp(f'{S.ESP}/socle/socle_{cible}.SHA256SUMS', open(sums, 'rb').read())
         _ecrire_esp(f'{S.ESP}/socle/socle_{cible}.SHA256SUMS.gpg', open(sig, 'rb').read())
         garde = {x['version'] for x in S.entrees()}
@@ -1080,7 +1080,7 @@ def _ecrire_socle(src: str, cible: str) -> dict:
     finally:
         for d in (verifie, os.path.dirname(sums)):
             if d:
-                shutil.rmtree(d, ignore_errors=True)
+                S.effacer_dossier(d)
     S.journal(f'mise à jour : socle {cible} écrit, essayé au prochain démarrage (retour automatique si échec)')
     return {'resultat': 'écrite', 'couche': 'socle', 'nom': 'socle', 'version': cible, 'redemarrage_requis': True}
 
@@ -1171,7 +1171,7 @@ def attester(depuis: str | None, out: dict) -> None:
     except S.SocleErreur as ex:
         ligne.update(ok=False, detail=str(ex))
     finally:
-        shutil.rmtree(t, ignore_errors=True)
+        S.effacer_dossier(t)
     out['appli'] = ligne
     out['controles'].append({'controle': f'appli : empreinte racine publiée ({n} {v})', 'ok': ligne['ok'], 'detail': ligne['detail']})
 

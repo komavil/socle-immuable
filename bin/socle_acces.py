@@ -23,7 +23,7 @@ import json
 import os
 import re
 import shlex
-import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -413,7 +413,7 @@ def _fermer_ssh():
     S.run(['systemctl', 'stop', UNITE], check=False)
     with contextlib.suppress(Exception):
         pare_feu(False)
-    shutil.rmtree(f'{S.RUN}/ssh', ignore_errors=True)
+    S.effacer_dossier(f'{S.RUN}/ssh')
 
 
 def _refermer():
@@ -567,16 +567,33 @@ def _crochet(*a, delai: float = 600) -> tuple[int, str]:
         return 124, type(x).__name__
 
 
-def reinitialiser(choix: str, auteur: str = '?', confirmation=None) -> dict:
+class ConfigIllisible(Exception):
+    """Données effacées, configuration illisible : accord demandé à la console (root, nom de la machine retapé)."""
+
+
+def reinitialiser(choix: str, auteur: str = '?', confirmation=None, sans_sauvegarde: str | None = None) -> dict:
     """reglages : retour aux réglages d'usine, données de l'appli gardées. donnees : réglages et données de l'appli effacés.
-    La configuration est d'abord sauvegardée ; l'effacement se fait au démarrage suivant, avant tout service de l'appli."""
+    La configuration est d'abord sauvegardée ; l'effacement se fait au démarrage suivant, avant tout service de l'appli.
+    Configuration illisible (appli abîmée) : refus ; pour `donnees`, `sans_sauvegarde` = nom de la machine retapé à la console."""
     if choix not in REINIT:
         raise S.SocleErreur('réinitialisation : reglages ou donnees')
     S.confirmer(confirmation, 'réinitialisation')
     rc, err = _crochet('pret', choix, delai=60)
     if rc:
         raise S.SocleErreur(f'réinitialisation refusée : {err or rc}')
-    s = S.config_sauver('reinitialisation')
+    # déjà demandée et pas finie : configuration sauvegardée à la première demande, appli fermée depuis, donc plus lisible
+    avant = S._lire_ordinaire(_marque_reinit()) if reinit_en_attente() else None
+    s = {'resultat': 'déjà sauvegardée'} if avant else S.config_sauver('reinitialisation')
+    if s.get('illisible'):
+        raison = f'configuration illisible, donc non sauvegardée ({S._court(s["illisible"])})'
+        if choix != 'donnees' or confirmation is not S.CONSOLE:
+            raise S.SocleErreur(f'réinitialisation refusée : {raison}')
+        if sans_sauvegarde is None:
+            raise ConfigIllisible(raison)
+        if sans_sauvegarde.strip() != socket.gethostname():
+            raise S.SocleErreur('réinitialisation refusée : nom de la machine différent')
+        S.journal(f'réinitialisation (donnees) demandée par {auteur} sans sauvegarde : {raison}', 'err')
+        s = {'resultat': 'sans sauvegarde, configuration illisible'}
     if s.get('resultat') == 'échec':
         raise S.SocleErreur(f'réinitialisation refusée : configuration non sauvegardée ({s.get("detail")})')
     auteur = re.sub(r'[^\w@.() -]', '_', str(auteur))[:64] or '?'
@@ -593,35 +610,35 @@ def reinitialiser(choix: str, auteur: str = '?', confirmation=None) -> dict:
     except S.SocleErreur:
         with S._verrou_config():
             S._remonter('rw')
-            try:
-                os.unlink(_marque_reinit())
+            try:                             # une demande pas finie reste : sans sa marque, l'appli s'ouvrirait avec les anciens comptes
+                S.ecrire_atomique(_marque_reinit(), avant, 0o600) if avant else os.unlink(_marque_reinit())
             finally:
                 S._relire_seule()
         raise
     return {'choix': choix, 'sauvegarde': s, 'redemarrage': True}
 
 
-def _montages() -> set[str]:
-    """Points de montage, montages liés compris (os.path.ismount ne voit pas ceux du même système de fichiers)."""
-    with open('/proc/self/mountinfo') as f:
-        return {re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), l.split()[4]) for l in f}
-
-
 def vider(d: str) -> None:
-    """Contenu d'un dossier, sans suivre un lien ni entrer dans un autre système de fichiers : un volume monté dessous n'est jamais touché."""
-    if os.path.islink(d) or not os.path.isdir(d):
-        return
-    ici, montes = os.lstat(d).st_dev, _montages()
-    for e in os.scandir(d):
-        st = e.stat(follow_symlinks=False)
-        if e.is_dir(follow_symlinks=False):
-            if st.st_dev != ici or os.path.realpath(e.path) in montes:
-                continue
-            vider(e.path)
-            with contextlib.suppress(OSError):
-                os.rmdir(e.path)
-        else:
-            os.unlink(e.path)
+    """Contenu d'un dossier, sans suivre un lien ni entrer dans un montage, même apparu pendant l'effacement (socle_effacer)."""
+    S._effaceur().vider(d)
+
+
+def _effacer(p: str) -> None:
+    """Une erreur remonte : la marque reste, la réinitialisation recommence au démarrage suivant."""
+    S._effaceur().retirer(p)
+
+
+def reinit_en_attente() -> bool:
+    """Demandée et pas finie : le service de l'appli reste fermé (unité conditionnée par la marque), un redémarrage recommence."""
+    return os.path.lexists(_marque_reinit())
+
+
+def _reinit_bilan(j: dict, erreur: str = '') -> dict:
+    S.ecrire_atomique(S._etat('reinit-resultat.json'), json.dumps(
+        {'ok': not erreur, 'choix': j['choix'], 'par': j.get('par'), 'ts': int(time.time()), 'detail': erreur}, ensure_ascii=False), 0o600)
+    S.journal(f'appliance réinitialisée ({j["choix"]}), demandée par {j.get("par")}' + (f' : incomplète, {erreur}' if erreur else ''),
+              'err' if erreur else 'notice')
+    return {'resultat': 'incomplet' if erreur else 'fait', 'choix': j['choix']}
 
 
 def reinit_appliquer() -> dict:
@@ -632,7 +649,7 @@ def reinit_appliquer() -> dict:
         j = None
     if not isinstance(j, dict) or j.get('choix') not in REINIT:
         return {'resultat': 'rien à faire'}
-    choix, erreurs = j['choix'], []
+    choix = j['choix']
     if not os.path.ismount(S.DONNEES):
         raise S.SocleErreur('réinitialisation : disque de données absent, rien n\'est effacé')
     # données de l'appli d'abord, clés et réglages ensuite : coupure au milieu = recommencé au démarrage suivant
@@ -642,32 +659,30 @@ def reinit_appliquer() -> dict:
                 vider(d)
     rc, err = _crochet('appliquer', choix)
     if rc:
-        erreurs.append(err or f'code {rc}')
+        # comptes de l'appli encore là : rien d'autre n'est effacé. Le mot de passe root reste, seul moyen de se connecter à la console
+        # pour redémarrer ou tout effacer ; l'appli, elle, ne démarre pas
+        return _reinit_bilan(j, err or f'code {rc}')
     for f in glob.glob(f'{S.ETAT_SOCLE}/*'):
         n = os.path.basename(f)
         garde = ('liaison.jeton',) if choix == 'donnees' else ('liaison.jeton', 'config.cle', 'integrite-historique.json', 'voies-historique.json',
                                                                'console-audit.jsonl', 'ssh')
         if n not in garde:
-            shutil.rmtree(f, ignore_errors=True) if os.path.isdir(f) and not os.path.islink(f) else os.unlink(f)
+            _effacer(f)
     if choix == 'donnees':
         vider(f'{S.DONNEES}/fichiers')
     with S._verrou_config():
         S._remonter('rw')
         try:
-            shutil.rmtree(f'{S.CONF}/avant-reinit', ignore_errors=True)
-            if choix == 'reglages' and os.path.isdir(f'{S.CONF}/gen'):
-                os.rename(f'{S.CONF}/gen', f'{S.CONF}/avant-reinit')       # versions signées gardées pour une reprise à la main
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(f'{S.CONF}/courant')
-            for d in ('gen', 'sceaux'):
-                shutil.rmtree(f'{S.CONF}/{d}', ignore_errors=True)
-            if not erreurs:
-                os.unlink(_marque_reinit())
+            # versions signées gardées pour une reprise à la main. Coupure juste après le renommage : « gen » n'existe plus, la copie reste
+            copie, gen = f'{S.CONF}/avant-reinit', f'{S.CONF}/gen'
+            if choix == 'donnees' or os.path.isdir(gen):
+                _effacer(copie)
+            if choix == 'reglages' and os.path.isdir(gen):
+                os.rename(gen, copie)
+            for p in ('courant', 'gen', 'sceaux'):
+                _effacer(f'{S.CONF}/{p}')
+            os.unlink(_marque_reinit())
             S._sync_dossier(S.CONF)
         finally:
             S._relire_seule()
-    S.ecrire_atomique(S._etat('reinit-resultat.json'), json.dumps(
-        {'ok': not erreurs, 'choix': choix, 'par': j.get('par'), 'ts': int(time.time()), 'detail': ' ; '.join(erreurs)}, ensure_ascii=False), 0o600)
-    S.journal(f'appliance réinitialisée ({choix}), demandée par {j.get("par")}' + (f' : incomplète, {erreurs[0]}' if erreurs else ''),
-              'err' if erreurs else 'notice')
-    return {'resultat': 'incomplet' if erreurs else 'fait', 'choix': choix}
+    return _reinit_bilan(j)

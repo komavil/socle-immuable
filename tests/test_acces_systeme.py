@@ -399,19 +399,27 @@ def test_reinit_au_demarrage_suivant(socle, acces, reinit, choix):  # noqa: F811
     assert len([a for a in socle.alertes if a[0] == 'socle-reinit']) == 1
 
 
-def test_reinit_ne_franchit_pas_un_montage(acces, tmp_path, monkeypatch):
-    d = tmp_path / 'd'
-    (d / 'volume/clients').mkdir(parents=True)
-    (d / 'volume/clients/fichier').write_text('client')
-    (d / 'base').write_text('x')
-    dehors = tmp_path / 'dehors'
+def test_reinit_ne_suit_pas_un_lien(acces, tmp_path):
+    """Montages : tests/test_effacer.py."""
+    d, dehors = tmp_path / 'd', tmp_path / 'dehors'
+    (d / 'sous').mkdir(parents=True)
+    (d / 'sous/base').write_text('x')
     dehors.mkdir()
     (dehors / 'garde').write_text('x')
     os.symlink(dehors, d / 'lien')
-    monkeypatch.setattr(acces, '_montages', lambda: {str(d / 'volume')})
     acces.vider(str(d))
-    assert (d / 'volume/clients/fichier').read_text() == 'client' and (dehors / 'garde').exists()
-    assert not (d / 'base').exists() and not (d / 'lien').is_symlink()
+    assert (dehors / 'garde').exists() and not list(d.iterdir())
+
+
+def test_reinit_effacement_refuse_la_marque_reste(socle, acces, reinit, monkeypatch):  # noqa: F811
+    acces.reinitialiser('reglages', 'admin', socle.CONSOLE)
+
+    def refus(p, **k):
+        raise PermissionError(13, 'refusé', p)
+    monkeypatch.setattr(socle._effaceur(), 'retirer', refus)
+    with pytest.raises(PermissionError):
+        acces.reinit_appliquer()
+    assert Path(socle.CONF, 'reinit.json').exists()
 
 
 def test_reinit_incomplete_rejouee(socle, acces, reinit, monkeypatch):  # noqa: F811
@@ -422,12 +430,123 @@ def test_reinit_incomplete_rejouee(socle, acces, reinit, monkeypatch):  # noqa: 
     assert acces.reinit_appliquer()['resultat'] == 'fait'
 
 
+def test_reinit_en_echec_n_efface_rien_d_autre(socle, acces, reinit, monkeypatch):  # noqa: F811
+    """Mot de passe root et versions signées gardés tant que l'appli n'a pas effacé ses comptes ; puis copie identique à l'origine."""
+    conf = Path(socle.CONF)
+
+    def contenu(d):
+        return {str(f.relative_to(d)): f.read_bytes() for f in sorted(d.rglob('*')) if f.is_file()}
+    acces.root_mot_de_passe(MDP, 'admin', socle.CONSOLE)
+    (conf / 'avant-reinit').mkdir()
+    (conf / 'avant-reinit/ancienne').write_text('réinitialisation précédente')
+    origine = contenu(conf / 'gen')
+    assert origine
+    acces.reinitialiser('reglages', 'admin', socle.CONSOLE)
+    monkeypatch.setattr(acces, '_crochet', lambda *a, **k: (1, 'base verrouillée') if a[0] == 'appliquer' else (0, ''))
+    for _ in range(2):
+        assert acces.reinit_appliquer()['resultat'] == 'incomplet' and acces.reinit_en_attente()
+        assert contenu(conf / 'gen') == origine and acces._bon(MDP, acces._garde()['empreinte'])
+    monkeypatch.setattr(acces, '_crochet', lambda *a, **k: (0, ''))
+    assert acces.reinit_appliquer()['resultat'] == 'fait'
+    assert contenu(conf / 'avant-reinit') == origine and not (conf / 'gen').exists() and not acces.reinit_en_attente()
+    assert not acces._garde()['empreinte']
+
+
+def test_reinit_coupee_apres_le_renommage(socle, acces, reinit, monkeypatch):  # noqa: F811
+    conf = Path(socle.CONF)
+    acces.reinitialiser('reglages', 'admin', socle.CONSOLE)
+    vrai = acces._effacer
+
+    def coupure(p):
+        if p.endswith('/courant'):
+            raise OSError('courant coupé')
+        vrai(p)
+    monkeypatch.setattr(acces, '_effacer', coupure)
+    with pytest.raises(OSError):
+        acces.reinit_appliquer()
+    n = len(list((conf / 'avant-reinit').iterdir()))
+    monkeypatch.setattr(acces, '_effacer', vrai)
+    assert n and acces.reinit_appliquer()['resultat'] == 'fait' and len(list((conf / 'avant-reinit').iterdir())) == n
+
+
+def test_reinit_inachevee_sortie_par_tout_effacer(socle, acces, reinit, monkeypatch):  # noqa: F811
+    """L'appli est fermée : sa configuration n'est plus lisible, mais elle a été sauvegardée à la première demande."""
+    acces.reinitialiser('reglages', 'admin', socle.CONSOLE)
+    monkeypatch.setattr(socle, 'config_sauver', lambda m: {'resultat': 'échec', 'detail': 'appli fermée'})
+    vrai = socle.console_arret
+
+    def refus(q, par):
+        raise socle.SocleErreur('arrêt refusé')
+    monkeypatch.setattr(socle, 'console_arret', refus)
+    with pytest.raises(socle.SocleErreur, match='arrêt refusé'):
+        acces.reinitialiser('donnees', 'admin', socle.CONSOLE)
+    assert json.loads(Path(socle.CONF, 'reinit.json').read_text())['choix'] == 'reglages'          # jamais retirée : l'appli s'ouvrirait
+    monkeypatch.setattr(socle, 'console_arret', vrai)
+    acces.reinitialiser('donnees', 'admin', socle.CONSOLE)
+    assert acces.reinit_appliquer() == {'resultat': 'fait', 'choix': 'donnees'} and not (reinit.persiste / 'sous').exists()
+
+
+@pytest.mark.parametrize('essai, rc, redemarre', [(False, 0, 0), (True, 1, 1)])
+def test_reinit_inachevee_sante_pas_attendue(socle, acces, reinit, monkeypatch, essai, rc, redemarre):  # noqa: F811
+    acces.reinitialiser('reglages', 'admin', socle.CONSOLE)
+    faits = []
+    v = socle._voies()
+    monkeypatch.setattr(v, 'bascule_manquee', lambda: False)
+    monkeypatch.setattr(v, 'voie_demarrage', lambda: 'complet')
+    monkeypatch.setattr(v, 'entree_courante', lambda: 'x')
+    monkeypatch.setattr(socle, 'en_essai', lambda: essai)
+    monkeypatch.setattr(socle, 'deux_images', lambda: False)
+    monkeypatch.setattr(socle, 'etat_initramfs', dict)
+    monkeypatch.setattr(socle, 'controle_sante', lambda *a, **k: pytest.fail('appli attendue'))
+    monkeypatch.setattr(socle, 'redemarrer_complet', lambda: faits.append(1))
+    assert socle.sain() == rc and len(faits) == redemarre
+
+
 def test_reinit_sans_disque_de_donnees_rien_efface(socle, acces, reinit, monkeypatch):  # noqa: F811
     acces.reinitialiser('donnees', 'admin', socle.CONSOLE)
     monkeypatch.setattr(socle.os.path, 'ismount', lambda p: p == socle.CONF)
     with pytest.raises(socle.SocleErreur, match='rien n'):
         acces.reinit_appliquer()
     assert (reinit.persiste / 'sous/base.sqlite').exists()
+
+
+@pytest.fixture
+def illisible(socle, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(socle, 'config_sauver', lambda m: {'resultat': 'sans destination', 'illisible': 'base illisible'})
+
+
+def test_reinit_configuration_illisible(socle, acces, reinit, illisible):  # noqa: F811
+    with pytest.raises(socle.SocleErreur, match='base illisible'):
+        acces.reinitialiser('reglages', 'console (root)', socle.CONSOLE, sans_sauvegarde='noeud-01a')
+    with pytest.raises(acces.ConfigIllisible, match='base illisible'):
+        acces.reinitialiser('donnees', 'console (root)', socle.CONSOLE)
+    with pytest.raises(socle.SocleErreur, match='nom de la machine'):
+        acces.reinitialiser('donnees', 'console (root)', socle.CONSOLE, sans_sauvegarde='autre')
+    assert not acces.reinit_en_attente() and not reinit.arrets and (reinit.persiste / 'sous/base.sqlite').exists()
+    acces.reinitialiser('donnees', 'console (root)', socle.CONSOLE, sans_sauvegarde=acces.socket.gethostname())
+    assert reinit.arrets == ['reboot'] and acces.reinit_appliquer() == {'resultat': 'fait', 'choix': 'donnees'}
+    assert socle.config_courante()['etat'] == 'aucune' and not (reinit.persiste / 'sous').exists()
+
+
+def test_reinit_configuration_illisible_jamais_par_le_web(socle, acces, reinit, illisible, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(socle, 'confirmer', lambda c, a: 'admin')
+    with pytest.raises(socle.SocleErreur, match='base illisible'):
+        acces.reinitialiser('donnees', 'admin', {'machine': 'x'}, sans_sauvegarde=acces.socket.gethostname())
+    assert not acces.reinit_en_attente()
+
+
+def test_ecran_reinit_configuration_illisible(socle, acces, reinit, illisible, monkeypatch):  # noqa: F811
+    """Mêmes gestes à la console : refus, avertissement, nom redemandé ; un administrateur de l'appli n'y a pas droit."""
+    monkeypatch.setattr(charger_ui().time, 'sleep', lambda n: None)
+    for compte, suite, arrets in (('admin', ['2', 'bon-mot-de-passe', 'noeud-01a', 'ENTREE'], []),
+                                  ('root', ['2', 'bon-mot-de-passe', 'noeud-01a', 'autre', 'ENTREE'], []),
+                                  ('root', ['2', 'bon-mot-de-passe', 'noeud-01a', 'noeud-01a'], ['reboot'])):
+        _, c = console(socle, suite)
+        monkeypatch.setattr(socle, 'console_connexion', lambda u, p: u)
+        monkeypatch.setattr(acces.socket, 'gethostname', lambda: 'noeud-01a')
+        c.compte = compte
+        c.ecran_reinit()
+        assert reinit.arrets == arrets and acces.reinit_en_attente() == bool(arrets)
 
 
 def test_ecran_reinit_mot_de_passe_et_nom(socle, acces, monkeypatch):  # noqa: F811

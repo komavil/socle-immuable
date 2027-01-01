@@ -44,7 +44,7 @@ install -m 0755 "$ICI/bin/socle-installateur" "$L/socle-installateur"
 install -m 0644 "$ICI/bin/socle_console.py" "$L/socle_console.py"
 install -m 0644 "$ICI/bin/socle_couches.py" "$L/socle_couches.py"
 install -m 0644 "$ICI/bin/socle_voies.py" "$L/socle_voies.py"
-for f in socle_ecran socle_etapes socle_acces socle_clavier; do install -m 0644 "$ICI/bin/$f.py" "$L/$f.py"; done
+for f in socle_ecran socle_etapes socle_acces socle_clavier socle_effacer; do install -m 0644 "$ICI/bin/$f.py" "$L/$f.py"; done
 install -m 0644 "$ICI/ecran/polices.bin" "$L/polices.bin"
 install -d "$L/claviers"; install -m 0644 "$ICI"/ecran/claviers/*.bmap "$L/claviers/"
 install -m 0755 "$ICI/bin/socle-suite" "$L/socle-suite"

@@ -5,6 +5,7 @@ shell qui copie dans un dossier (comme le type « local » de ksocle)."""
 import importlib.util
 import json
 import re
+import subprocess
 import os
 import threading
 import time
@@ -669,12 +670,48 @@ def test_arret_enregistre_ce_qui_ne_l_etait_pas_puis_copie(socle):
 def test_arret_crochet_en_echec_derniere_version_copiee_et_alerte_au_demarrage(socle):
     enregistrer(socle, BASE)
     reelle(socle, BASE, 'echo "base illisible" >&2; exit 1')
-    assert socle.config_sauver()['resultat'] == 'envoyée'
+    r = socle.config_sauver()
+    assert r['resultat'] == 'envoyée' and 'illisible' not in r
     m = json.loads(Path(socle.CONFIG_ARRET).read_text())
     assert m['ok'] is False and 'base illisible' in m['detail']
     socle.alertes.clear()
     socle.demarrage_alertes()
     assert socle.alertes[0][:2] == ('socle-config-arret', 'danger') and 'base illisible' in socle.alertes[0][2]
+
+
+def test_reglages_illisibles_et_rien_d_envoye_signale(socle, monkeypatch):
+    enregistrer(socle, BASE)
+    reelle(socle, BASE, 'sleep 60')
+    vraie = socle.config_reelle
+    monkeypatch.setattr(socle, 'config_reelle', lambda delai: vraie(1))
+    monkeypatch.setattr(socle, '_destination', lambda *a, delai=0: (socle.EX_SANS_DESTINATION, '', ''))
+    r = socle.config_sauver('reinitialisation')
+    assert r['resultat'] == 'sans destination' and 'pas de réponse' in r['illisible']
+
+
+@pytest.mark.parametrize('code, illisible', [(65, True), (1, False)])
+def test_destination_reglages_illisibles_ou_injoignable(socle, monkeypatch, code, illisible):
+    enregistrer(socle, BASE)
+    monkeypatch.setattr(socle, '_destination', lambda *a, delai=0: (code, '', 'base fermée'))
+    r = socle.config_sauver('reinitialisation')
+    assert r['resultat'] == 'échec' and r.get('illisible') == ('base fermée' if illisible else None)
+
+
+def test_raison_derniere_ligne_de_python_lignes_entieres_d_un_outil(socle, monkeypatch):
+    dit = []
+    monkeypatch.setattr(socle, 'journal', lambda m, n='info': dit.append(m))
+
+    def p(err, out=''):
+        return subprocess.CompletedProcess([], 1, out, err)
+    trace = 'Traceback (most recent call last):\n  File "x.py", line 1, in f\n    g()\n    ~^^\nPermissionError: [Errno 13] refusé : /data\n\n'
+    assert socle.raison(p(trace)) == socle._court(trace) == 'PermissionError: [Errno 13] refusé : /data'
+    assert any('line 1' in x for x in dit)                                       # le détail au journal
+    assert socle.raison(p('    ~~~~^^^^^^\nValueError: coupée\n')) == 'ValueError: coupée'
+    dit.clear()
+    assert socle.raison(p('sfdisk: /dev/sdz: cannot open: No medium found\nsfdisk: échec\n')) == \
+        'sfdisk: /dev/sdz: cannot open: No medium found | sfdisk: échec' and not dit
+    assert socle.raison(p('une ligne trop longue pour tenir avec la suivante\nla cause\n'), 30) == 'la cause' and len(dit) == 2
+    assert socle.raison(p('', 'mot de passe: abc')) == 'mot de passe: ***' and socle.raison(p('')) == 'code 1'
 
 
 def test_arret_crochet_muet_borne(socle, monkeypatch):

@@ -882,7 +882,7 @@ def crochet(quoi: str, voie: str, resultat: str = '', delai: int = 600) -> tuple
     try:
         p = subprocess.run(shlex.split(cmd) + [quoi, voie] + ([resultat] if resultat else []), capture_output=True, text=True,
                            errors='replace', timeout=delai, stdin=subprocess.DEVNULL)
-        return p.returncode, (p.stdout + p.stderr).strip()[-300:]
+        return p.returncode, S.raison(p) if p.returncode else (p.stdout + p.stderr).strip()[-300:]
     except (OSError, ValueError, subprocess.TimeoutExpired) as ex:
         return 1, type(ex).__name__
 
@@ -1348,7 +1348,7 @@ def _demonter_suite(suite: str, dm: str):
     for n in ('root', 'appli'):
         _fermer_dm(f'socle-{n}{dm}')
     if not _montages(suite):                             # jamais d'effacement à travers un montage resté en place
-        shutil.rmtree(suite, ignore_errors=True)
+        S.effacer_dossier(suite)
 
 
 def controler_suite(suite: str, dm: str, rh_socle: str, rh_appli: str, version: str):
@@ -1400,7 +1400,7 @@ def _soft(d: dict, c: dict, x: dict):
                             f'{source}/usr/share/initramfs-tools/scripts', suite, dm, f'{suite}/ligne', f'{suite}/liaison'],
                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
         if p.returncode != 0:
-            raise Echec(f'nouvelle racine non préparée : {(p.stderr or p.stdout).strip()[-200:]}')
+            raise Echec(f'nouvelle racine non préparée : {S.raison(p, 200)}')
         rh_appli = x['roothash'] if c['couche'] == 'appli' else e.get('appli_roothash', '')
         controler_suite(suite, dm, uki['roothash'], rh_appli, c['paire'][1])
         # rien n'est rétabli après cette ligne : le démarrage suivant conclut

@@ -413,6 +413,15 @@ def _acces():
     return _voisin('socle_acces')
 
 
+def _effaceur():
+    return _voisin('socle_effacer')
+
+
+def effacer_dossier(d: str) -> None:
+    """Tout effacement récursif du socle : jamais à travers un lien ni un montage (socle_effacer). Dossier de travail : erreurs ignorées."""
+    _effaceur().retirer(d, ignorer=True)
+
+
 def _etapes():
     return _voisin('socle_etapes')
 
@@ -1122,6 +1131,13 @@ def sain() -> int:
         redemarrer_complet()
         return 1
     essai = efivar('LoaderBootCountPath') is not None if v.entree_courante() is None else en_essai()
+    if _acces().reinit_en_attente():
+        # appli fermée exprès, pas en panne : l'attendre cacherait l'accueil, qui dit quoi faire. Essai ou voie rapide : redémarrage complet
+        journal('réinitialisation pas finie : appli fermée, santé non contrôlée', 'err')
+        if essai or v.voie_demarrage() != 'complet' or (deux_images() and _couches().essai_en_cours()):
+            redemarrer_complet()
+            return 1
+        return 0
     ok = True
     if deux_images() and e.get('socle_seul') == '1' and e.get('media') == 'disque' and e.get('secours') != '1':
         # aucune appli chargée : jamais un démarrage sain (un socle à l'essai serait validé alors que rien ne tourne)
@@ -1184,7 +1200,7 @@ def fichiers_sauver() -> list[str]:
         if garde is not None and garde == _lire_ordinaire(f):
             continue
         if os.path.lexists(dst) and (os.path.islink(dst) or not os.path.isfile(dst)):
-            os.unlink(dst) if not os.path.isdir(dst) or os.path.islink(dst) else shutil.rmtree(dst)
+            os.unlink(dst) if not os.path.isdir(dst) or os.path.islink(dst) else _effaceur().retirer(dst)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         st = os.stat(f)
         shutil.copy2(f, dst)
@@ -1250,7 +1266,7 @@ def _identifiants_neufs(u: str) -> str:
         if dev:
             try:
                 p = run(['tune2fs', '-U', 'random', dev], check=False)
-                detail = (p.stderr or '?').strip()[-200:] if p.returncode else ''
+                detail = raison(p, 200) if p.returncode else ''
             except (OSError, SocleErreur, subprocess.TimeoutExpired) as ex:        # jamais bloquant pour la liaison
                 detail = str(ex)[:200]
             if detail:
@@ -1508,7 +1524,7 @@ def sceau_controler(nom: str, chemin: str, libelle: str) -> str:
         return 'conforme'               # une alerte d'avant reste jusqu'à son acquittement : le redémarrage ne l'efface pas
     if os.path.islink(chemin) or (os.path.lexists(chemin) and not os.path.isfile(chemin)):
         if os.path.isdir(chemin) and not os.path.islink(chemin):
-            shutil.rmtree(chemin)
+            _effaceur().retirer(chemin)
         else:
             os.unlink(chemin)
     ecrire_atomique(chemin, foi, 0o600)
@@ -2194,6 +2210,7 @@ EXPORT_MAGIC = b'SOCLECONF1\n'
 EXPORT_EXT = '.kconf'
 EXPORT_MAX = 5 << 20
 EXPORT_TETE_MAX = 64 << 10
+EX_ILLISIBLE = 65                 # crochet : réglages de l'appli illisibles (données abîmées), rien n'a pu être essayé
 EX_SANS_DESTINATION = 69          # crochet : aucune destination réglée dans l'appli (pas une panne : pas d'alerte)
 CHOIX_DEST_MAX = 20               # fichiers de la destination récupérés et vérifiés (les plus récents)
 CHOIX_INACTIVITE_S = 120          # sans touche pendant ce temps après la première : démarrage avec la dernière version
@@ -2299,16 +2316,41 @@ def config_ouvrir_export(octets: bytes, nom: str | None = None) -> dict:
             'sha256': hashlib.sha256(texte).hexdigest()}
 
 
+def _sans_secret(l: str) -> str:
+    return re.sub(r'(?i)((?:pass(?:word)?|mdp|mot de passe|secret|token|jeton)\s*[=:]\s*)\S+', r'\1***', l)
+
+
+def _lignes_utiles(texte: str) -> tuple[list[str], bool]:
+    """Lignes non vides, et si c'est une trace Python, même coupée (« Traceback », « ~~~^^^ »)."""
+    l = [x for x in (''.join(c if c.isprintable() else ' ' for c in x).strip() for x in (texte or '').splitlines()) if x]
+    return l, any(x.startswith('Traceback (most recent call last)') or re.fullmatch(r'[~^ ]*\^[~^ ]*', x) for x in l)
+
+
 def _court(texte: str) -> str:
-    """Première ligne utile d'une sortie, sans valeur de mot de passe ou de jeton (journal, alertes)."""
-    l = next((x.strip() for x in (texte or '').splitlines() if x.strip()), '')
-    l = re.sub(r'(?i)((?:pass(?:word)?|mdp|mot de passe|secret|token|jeton)\s*[=:]\s*)\S+', r'\1***', l)
-    return l[:200]
+    """Première ligne utile d'une sortie (la dernière d'une trace Python : c'est elle qui dit la cause), sans valeur de mot de passe ou de
+    jeton (journal, alertes)."""
+    l, trace = _lignes_utiles(texte)
+    return _sans_secret(l[-1 if trace else 0])[:200] if l else ''
+
+
+def raison(p, borne: int = 300) -> str:
+    """Pourquoi un programme a échoué, pour l'écran. Python : sa dernière ligne, jamais un bout de trace. Outil système : ses dernières
+    lignes entières, la cause n'est pas toujours sur la dernière. Le reste au journal."""
+    l, trace = _lignes_utiles((p.stderr or '') if (p.stderr or '').strip() else p.stdout)
+    l = [_sans_secret(x) for x in l]
+    if not l:
+        return f'code {p.returncode}'
+    n = 1
+    while not trace and n < len(l) and len(' | '.join(l[-n - 1:])) <= borne:
+        n += 1
+    for x in l[-40:] if n < len(l) or len(l[-1]) > borne else ():
+        journal(f'détail : {x}', 'warning')
+    return ' | '.join(l[-n:])[:borne]
 
 
 def _destination(action: str, *args: str, delai: float) -> tuple[int, str, str]:
     """Crochet SOCLE_CONFIG_DESTINATION de l'appli : « <cmd> envoyer FICHIER NOM | lister | recuperer NOM FICHIER |
-    supprimer NOM » (recuperer reçoit aussi la taille maximale en octets : refuser au-delà). Code 0 = fait, 69 = aucune destination réglée, autre = panne ; délai borné (groupe de processus
+    supprimer NOM » (recuperer reçoit aussi la taille maximale en octets : refuser au-delà). Code 0 = fait, 69 = aucune destination réglée, 65 = réglages de l'appli illisibles, autre = panne ; délai borné (groupe de processus
     tué à l'échéance : smbclient, sftp… compris). (-1, '', 'non déclaré') si l'appli n'a pas de crochet."""
     cmd = app_conf().get('SOCLE_CONFIG_DESTINATION')
     if not cmd:
@@ -2380,7 +2422,9 @@ def config_sauver(motif: str = 'arret') -> dict:
     except Exception as e:
         journal(f'fichiers d\'identité non reportés : {e}', 'err')
     try:
-        return _config_sauver(motif)
+        r, illisible = _config_sauver(motif)
+        # copie envoyée quand même : la version signée est à l'abri, seuls des réglages pas encore enregistrés manquent
+        return {**r, 'illisible': illisible} if illisible and r.get('resultat') != 'envoyée' else r
     except Exception as e:                       # jamais de trace muette : marque + alerte, l'arrêt continue
         detail = f'{type(e).__name__} : {_court(str(e))}'
         try:
@@ -2393,7 +2437,13 @@ def config_sauver(motif: str = 'arret') -> dict:
         return {'resultat': 'échec', 'detail': detail}
 
 
-def _config_sauver(motif: str) -> dict:
+def _config_sauver(motif: str) -> tuple[dict, str]:
+    """Résultat, et pourquoi les réglages en service n'ont pas pu être relus ('' : lus, ou rien à lire)."""
+    lu = {'illisible': ''}
+    return _config_sauver_lire(motif, lu), lu['illisible']
+
+
+def _config_sauver_lire(motif: str, lu: dict) -> dict:
     """Sauvegarde de la version en service vers la destination (avant l'arrêt : ExecStop= de socle-config-arret).
     Jamais d'exception ni d'attente au-delà du délai réglé : l'arrêt continue toujours ; échec = alerte + marque sur le
     disque de données (alerte relevée au démarrage suivant)."""
@@ -2427,7 +2477,7 @@ def _config_sauver(motif: str) -> dict:
         if (texte := config_reelle(30)) is not None:
             config_arret(texte)
     except (SocleErreur, OSError, ValueError) as e:
-        manque = str(e)
+        manque = lu['illisible'] = str(e) or type(e).__name__
         journal(f'réglages en service non contrôlés avant l\'arrêt : {e}', 'err')
     t0 = time.monotonic()                                    # le délai réglé est celui de la destination
     if not r['sauvegarde_arret']:
@@ -2454,6 +2504,8 @@ def _config_sauver(motif: str) -> dict:
         marque(True, 'aucune destination réglée')
         return {'resultat': 'sans destination', 'detail': detail}
     if rc != 0:
+        if rc == EX_ILLISIBLE:
+            lu['illisible'] = detail or f'code {rc}'
         m = marque(False, detail or f'code {rc}', nom)
         alerte('socle-config-arret', 'danger', f'configuration non sauvegardée avant l\'{motif} : {m["detail"]}',
                delai=max(3.0, min(10.0, reste() + 10)))
@@ -2753,7 +2805,7 @@ def config_revenir(texte: bytes, delai: float = REVENIR_S) -> tuple[bytes, bool]
                 raise SocleErreur(f'retour à une configuration refusé : texte invalide ({e})') from None
         return rendu, entiere
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        effacer_dossier(d)
 
 
 def _retour_apercu(texte: bytes) -> str:
@@ -3089,10 +3141,12 @@ def demarrage_choix() -> dict:
         return {'resultat': 'ignoré'}
     if _voies().voie_demarrage() != 'complet':
         return {'resultat': 'ignoré', 'detail': 'mise en service rapide : même configuration'}      # la coupure n'attend personne
+    if _acces().reinit_en_attente():
+        return {'resultat': 'ignoré', 'detail': 'réinitialisation pas finie : appli fermée'}
     r = reglages()['configuration']
     if not r['choix_demarrage'] or r['delai_choix_s'] <= 0:
         return {'resultat': 'ignoré'}
-    shutil.rmtree(CHOIX, ignore_errors=True)
+    effacer_dossier(CHOIX)
     versions, refusees = _versions_locales()
     if not versions:
         _ecrire_choix({'etat': 'termine', 'resultat': 'aucune configuration', 'refusees': refusees})
@@ -4330,7 +4384,7 @@ def _definitions(source: str | None, app: str | None = None) -> str:
     if not local and not re.fullmatch(r'https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._~%/-]*)?', src):
         raise SocleErreur('source : URL https ou dossier local')
     rep = f'{RUN}/sysupdate.d'
-    shutil.rmtree(rep, ignore_errors=True)
+    effacer_dossier(rep)
     os.makedirs(rep)
     typ = 'regular-file' if local else 'url-file'
     dev = f'/dev/{disque()}'
@@ -4380,7 +4434,7 @@ def _sums_source(source: str) -> tuple[str, str]:
     try:
         return _sums_source_dans(source, t)
     except BaseException:
-        shutil.rmtree(t, ignore_errors=True)       # rien ne reste dans /run après un refus
+        effacer_dossier(t)       # rien ne reste dans /run après un refus
         raise
 
 
@@ -4428,7 +4482,7 @@ def maj_verifier(source: str | None) -> dict:
     vs = d.get('all') or [v.get('version') for v in (d if isinstance(d, list) else d.get('versions', [])) if isinstance(v, dict)]
     neuves = [v for v in vs if v and _cmp(v, cour) > 0]
     return {'courante': cour, 'disponibles': vs, 'nouvelle': max(neuves, key=_cle_version) if neuves else None,
-            'code': p.returncode, 'erreur': p.stderr.strip()[-500:] if p.returncode else None}
+            'code': p.returncode, 'erreur': raison(p, 500) if p.returncode else None}
 
 
 def _cle_version(v: str):
@@ -4485,7 +4539,7 @@ def _purger_copies():
             continue
         for n in noms:
             if n.startswith(prefixes) and not os.path.islink(f'{rep}/{n}'):
-                shutil.rmtree(f'{rep}/{n}', ignore_errors=True)
+                effacer_dossier(f'{rep}/{n}')
 
 
 def _dossier_copie(besoin: int) -> str:
@@ -4558,7 +4612,7 @@ def _copie_verifiee(src: str, app: str, cible: str, noms: dict, sums: str, sig: 
         shutil.copyfile(sums, os.path.join(t, 'SHA256SUMS'))
         shutil.copyfile(sig, os.path.join(t, 'SHA256SUMS.gpg'))
     except BaseException:
-        shutil.rmtree(t, ignore_errors=True)
+        effacer_dossier(t)
         raise
     journal(f'mise à jour : {len(attendus)} fichiers de la version {cible} conformes aux empreintes signées')
     return t
@@ -4577,7 +4631,7 @@ def maj_appliquer(source: str | None, couche: str | None = None) -> dict:
         try:
             return _maj_appliquer(source, src, cf, sums, sig)
         finally:
-            shutil.rmtree(os.path.dirname(sums), ignore_errors=True)     # empreintes téléchargées ou copiées : rien ne reste
+            effacer_dossier(os.path.dirname(sums))     # empreintes téléchargées ou copiées : rien ne reste
 
 
 def _maj_appliquer(source: str | None, src: str, cf: dict, sums: str, sig: str) -> dict:
@@ -4600,9 +4654,9 @@ def _maj_appliquer(source: str | None, src: str, cf: dict, sums: str, sig: str) 
         p = _sysupdate(defs, 'update', cible)
     finally:
         if verifie:
-            shutil.rmtree(verifie, ignore_errors=True)
+            effacer_dossier(verifie)
     if p.returncode != 0:
-        raise SocleErreur(f'systemd-sysupdate : {p.stderr.strip()[-800:]}')
+        raise SocleErreur(f'systemd-sysupdate : {raison(p, 800)}')
     os.makedirs(f'{ESP}/socle', exist_ok=True)
     shutil.copyfile(sums, f'{ESP}/socle/{cf["SOCLE_APP"]}_{cible}.SHA256SUMS')
     shutil.copyfile(sig, f'{ESP}/socle/{cf["SOCLE_APP"]}_{cible}.SHA256SUMS.gpg')
@@ -4785,7 +4839,7 @@ def _nettoyage_essayer(motif: str, reprise: int) -> tuple[int, str, bool]:
         try:
             p = subprocess.run(shlex.split(cmd) + [motif, str(reprise)], capture_output=True, text=True, errors='replace', timeout=1800,
                                stdin=subprocess.DEVNULL)
-            rc, sortie = p.returncode, (p.stdout + p.stderr).strip()[-500:]
+            rc, sortie = p.returncode, raison(p, 500) if p.returncode else (p.stdout + p.stderr).strip()[-500:]
             if rc:
                 return rc, sortie, True
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
@@ -4873,7 +4927,7 @@ def _reinstaller_deux_images(dev: str, app: str, label: str, sver: str, e: dict)
     p = run([f'{LIB}/socle-disque', 'reparer-images', '--disque', dev, '--socle', source, '--socle-version', sver,
              '--appli', source, '--app', app, '--label', label, '--version', ver], check=False, timeout=3600)
     if p.returncode != 0:
-        raise SocleErreur(p.stderr.strip()[-500:])
+        raise SocleErreur(raison(p, 500))
     for couche, v in (('socle', sver), ('appli', ver)):
         _couches()._noter_versions((couche, v))     # version du support voulue, même plus ancienne
     journal(f'dépannage : système de {dev} réinstallé (socle {sver}, {app} {ver}), configuration et données conservées', 'notice')
@@ -4923,7 +4977,7 @@ def reinstaller(dev: str, confirmation=None) -> dict:
         p = run([f'{LIB}/socle-disque', 'reparer', '--disque', dev, '--artefacts', t, '--app', app, '--label', label,
                  '--version', ver], check=False, timeout=3600)
         if p.returncode != 0:
-            raise SocleErreur(p.stderr.strip()[-500:])
+            raise SocleErreur(raison(p, 500))
     journal(f'secours : système de {dev} réinstallé en {app} {ver} (configuration et données conservées)', 'notice')
     return {'disque': dev, 'version': ver, 'detail': p.stdout.strip()}
 
@@ -5088,7 +5142,10 @@ def main(argv: list[str]) -> int:
         elif cmd == 'acces-cles':
             r = _acces().cles_definir(sys.stdin.read(200000).splitlines(), _opt(a, '--auteur', 'ligne de commande'), CONSOLE)
         elif cmd == 'reinitialiser':
-            r = _acces().reinitialiser(a[0], _opt(a, '--auteur', 'ligne de commande'), CONSOLE)
+            try:
+                r = _acces().reinitialiser(a[0], _opt(a, '--auteur', 'ligne de commande'), CONSOLE)
+            except _acces().ConfigIllisible as e:
+                raise SocleErreur(f'réinitialisation refusée : {e} (menu de la console, root)') from None
         elif cmd == 'reinit-appliquer':
             r = _acces().reinit_appliquer()
         elif cmd == 'etapes':

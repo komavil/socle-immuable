@@ -16,7 +16,8 @@ construction si la couche ferait autre chose qu'AJOUTER des fichiers au socle :
   - unité de SOCLE_SERVICES (app.conf) absente des deux images : la voie « services » l'ignorerait, et le service mal nommé garderait
     l'ancien code après une mise en service dite réussie ;
   - configuration signée mal ordonnée : unité qui l'applique lancée sans attendre le menu de démarrage (socle-config-choix.service), service
-    principal arrêté après la dernière lecture des réglages (socle-config-arret.service), ou crochet de configuration ou de console absent.
+    principal arrêté après la dernière lecture des réglages (socle-config-arret.service), ou crochet de configuration ou de console absent ;
+  - chemin ou programme cité sans « - » par une unité de la couche et absent des deux images : systemd refuserait de lancer le service.
 
 Les fichiers que plusieurs paquets alimentent et que l'initramfs refait au démarrage (comptes, cache de l'éditeur de
 liens) et les restes de l'installation (caches, journaux, base dpkg, index apt) sont retirés de la couche.
@@ -230,6 +231,57 @@ def refus_configuration(haut: str) -> list[str]:
     return out
 
 
+# options dont systemd exige que chaque chemin existe : sans « - », l'unité ne démarre pas (226/NAMESPACE ; systemd.exec(5))
+CHEMINS_EXIGES = re.compile(r'^(ExecPaths|NoExecPaths|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths|BindPaths|BindReadOnlyPaths|RootDirectory'
+                            r'|WorkingDirectory)$')
+EXEC = re.compile(r'^Exec(Start|StartPre|StartPost|Reload|Stop|StopPost|Condition)$')
+# créés au démarrage, ou fournis par le noyau : invisibles à la construction
+VOLATILS = re.compile(r'^/(run|proc|sys|dev|tmp|var|srv)(/|$)')
+
+
+def _existe(chemin: str, racines: tuple[str, ...], sauts: int = 0) -> bool:
+    """Chemin présent dans l'image (couche puis socle), liens suivis sans jamais sortir des racines."""
+    fait = ''
+    morceaux = [x for x in chemin.split('/') if x not in ('', '.')]
+    for i, x in enumerate(morceaux):
+        if x == '..':
+            fait = os.path.dirname(fait)
+            continue
+        ici = next((p for r in racines for p in [os.path.join(r, fait.lstrip('/'), x)] if os.path.lexists(p)), None)
+        if ici is None:
+            return False
+        if os.path.islink(ici):
+            if sauts > 40:
+                return False
+            cible = os.readlink(ici)
+            return _existe('/'.join([cible if cible.startswith('/') else f'{fait}/{cible}', *morceaux[i + 1:]]), racines, sauts + 1)
+        fait += '/' + x
+    return True
+
+
+def refus_chemins(haut: str, bas: str) -> list[str]:
+    """Chemins et programmes cités par les unités de la couche (fragments .d compris), absents de la couche et du socle."""
+    out = []
+    for d in UNITES:
+        for rac, _, fichiers in os.walk(os.path.join(haut, d)):
+            for f in fichiers:
+                p = os.path.join(rac, f)
+                if not f.endswith(('.service', '.conf')) or os.path.islink(p):
+                    continue
+                with open(p, encoding='utf-8', errors='replace') as x:
+                    cles = re.findall(r'(?m)^(\w+)=(.*)$', x.read().replace('\\\n', ' '))
+                propre = next((v.strip().lstrip('/') for k, v in cles if k == 'RootDirectory' and v.strip()), '')   # racine propre à l'unité
+                for cle, v in cles:
+                    for c in v.split()[:1 if EXEC.match(cle) else None] if EXEC.match(cle) or CHEMINS_EXIGES.match(cle) else ():
+                        prefixe, c = re.fullmatch(r'"?([-+@:!|]*)([^:"]*).*', c).groups()
+                        if '-' in prefixe or not c.startswith('/') or '%' in c or VOLATILS.match(c):
+                            continue
+                        r = '' if cle == 'RootDirectory' else propre
+                        if not _existe(c, (os.path.join(haut, r), os.path.join(bas, r))):
+                            out.append(f'{os.path.relpath(p, os.path.join(haut, d))} : {cle} cite {c}, absent de l\'image : le service ne démarrerait pas')
+    return sorted(set(out))
+
+
 def controler(haut: str, bas: str, repris: list[str], paquets_bas: dict | None = None,
               paquets_fusion: dict | None = None, bas_precedent: str | None = None, noyaux: list[str] | None = None) -> dict:
     refus: list[str] = []
@@ -374,6 +426,7 @@ def controler(haut: str, bas: str, repris: list[str], paquets_bas: dict | None =
                 refus.append(f'{quoi} {nom} : identifiant {ident} déjà pris par « {pris[ident]} » dans le socle')
     refus += refus_services(haut, bas)
     refus += refus_configuration(haut)
+    refus += refus_chemins(haut, bas)
     # paquets Debian
     nouveaux = {}
     if paquets_bas is not None and paquets_fusion is not None:
