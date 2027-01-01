@@ -1061,7 +1061,7 @@ def _activer(demandee: str | None, qui: str) -> dict:
         raise _refus(f'mise en service non lancée : {r["raison"]}')
     ident = f'{int(time.time())}-{os.urandom(3).hex()}'
     s = {'id': ident, 'voie': r['voie'], 'demandee': demandee, 'cible': r['cible'], 'ecartees': r['ecartees'], 'raison': r['raison'],
-         'qui': re.sub(r'[^\w@.() -]', '_', str(qui))[:64], 'debut': round(time.time(), 1), 'boot_id': _boot_id(), 'etape': None,
+         'qui': S.qui_ecrit(qui), 'debut': round(time.time(), 1), 'boot_id': _boot_id(), 'etape': None,
          'etapes': [], 'resultat': 'en_cours', 'fin': None, 'coupure_debut': None, 'coupure_s': None}
     etape(s, 'demandée')
     p = S.run(['systemd-run', '--no-block', '--collect', '--unit=socle-voie', '--property=TimeoutStopSec=300',

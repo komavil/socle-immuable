@@ -103,6 +103,7 @@ RUN = '/run/socle'
 CONF = f'{RUN}/conf'
 DONNEES_UUID = f'{CONF}/donnees.uuid'
 DONNEES = '/var/lib/socle/donnees'
+CGROUPES = '/sys/fs/cgroup/system.slice'      # processus de chaque service (cgroup.procs)
 ETAT_SOCLE = f'{DONNEES}/socle'           # état du socle sur le disque de données
 REGLAGES = f'{ETAT_SOCLE}/reglages.json'
 CLE_CONFIG = f'{ETAT_SOCLE}/config.cle'   # clé HMAC de signature de la configuration (32 octets, 0600)
@@ -173,8 +174,18 @@ CONFIRMATION_FENETRE = 300
 _echecs: dict[str, list[float]] = {}
 
 
+TRANSMIS = 'mot de passe de l\'appliance confirmé, nom transmis par l\'application'
+QUI_MAX = 160                              # un nom de 64 caractères après TRANSMIS
+
+
+def qui_ecrit(qui) -> str:
+    """Auteur tel qu'il est écrit dans l'audit, les alertes et les états de root."""
+    return re.sub(r"[^\w@.,:'() -]", '_', str(qui))[:QUI_MAX] or '?'
+
+
 def confirmer(confirmation, action: str) -> str:
-    """Vérifie la confirmation d'une action sensible (moteur root). Renvoie l'utilisateur confirmé ; SocleErreur sinon."""
+    """Vérifie la confirmation d'une action sensible (moteur root). Renvoie l'auteur à écrire ; SocleErreur sinon. Vérificateur qui porte
+    `secret_partage = True` : il contrôle un mot de passe commun, pas à qui il est ; l'auteur rendu le dit au lieu du nom seul."""
     if confirmation is CONSOLE:
         return 'console'
     if not isinstance(confirmation, dict):
@@ -202,6 +213,8 @@ def confirmer(confirmation, action: str) -> str:
         journal(f'{action} : confirmation refusée par le moteur root ({qui})', 'notice')
         raise SocleErreur(f'{action} : confirmation refusée par le moteur root (mot de passe ou code)')
     _echecs.pop(qui, None)
+    if getattr(VERIFICATEUR, 'secret_partage', False) is True:
+        qui = f'{TRANSMIS} : {_qui_propre(qui)}'
     journal(f'{action} : confirmation vérifiée par le moteur root ({qui})')
     return qui
 
@@ -1730,7 +1743,7 @@ def config_echec(erreur, auteur: str = '?') -> dict:
     except Exception:
         n = None
     e = {'ts': ts, 'depuis': avant.get('depuis') or ts, 'echecs': int(avant.get('echecs') or 0) + 1,
-         'erreur': _ligne(erreur), 'auteur': _ligne(auteur, 120), 'derniere_version': n,
+         'erreur': _ligne(erreur), 'auteur': _ligne(auteur, QUI_MAX), 'derniere_version': n,
          'alerte_ts': avant.get('alerte_ts') or 0}
     alerter = ts - int(e['alerte_ts'] or 0) >= 3600
     if alerter:
@@ -1802,7 +1815,7 @@ def _config_enregistrer(fichier: str, auteur: str, motif: str, fuseau: str | Non
         repris = [x['reglage'] for x in e['ecarts'] if x['reglage'] in change]
         if repris:
             motif = f'{str(motif)[:150]} ; réglages différents constatés le {_date(e["ts"])} repris : {", ".join(repris)}'
-    meta = {'n': n, 'ts': int(time.time()), 'auteur': str(auteur)[:120], 'motif': str(motif)[:300],
+    meta = {'n': n, 'ts': int(time.time()), 'auteur': str(auteur)[:QUI_MAX], 'motif': str(motif)[:300],
             'version_app': version or version_app(), 'fuseau': _fuseau() if fuseau is None else fuseau}
     _cle_assurer()          # seul endroit où la clé de signature est créée
     sig = {'meta': meta, 'hmac': _signature(texte, meta)}
@@ -2997,7 +3010,7 @@ def _menu_texte(versions: list[dict], refusees: list[int], debut: int, hauteur: 
     place = max(4, hauteur - 11 - bool(refusees))
     l = ['\033[2J\033[H', 'CONFIGURATION AU DÉMARRAGE / BOOT CONFIGURATION', '']
     for i, c in enumerate(versions[debut:debut + place], debut + 1):
-        motif = _ligne(' : '.join(str(x) for x in (c['auteur'], c['motif']) if x), 34)
+        motif = _ligne(' : '.join(str(x) for x in (str(c['auteur'] or '').replace(TRANSMIS, 'nom transmis'), c['motif']) if x), 34)
         l.append(f'{">" if i == 1 else " "} [{i:2}] {c["date"]:<25} version {c["n"]:<4} {motif}')
     suite = debut + place if debut + place < len(versions) else 0
     if refusees:
@@ -3612,7 +3625,7 @@ def console_applique_a_chaud() -> bool:
 def console_audit(qui: str, action: str, detail=None):
     """Journal d'audit de la console : syslog (authpriv, renvoyé au syslog distant) + fichier borné sur le disque de
     données. Jamais de secret : les détails sont des noms, numéros, adresses et résultats."""
-    qui = re.sub(r'[^\w@.() -]', '_', str(qui))[:120]
+    qui = qui_ecrit(qui)
     d = json.dumps(detail, ensure_ascii=False, default=str) if detail is not None else ''
     journal(f'console : {action} ({qui}){" : " + _court(d) if d else ""}', 'notice')
     if not os.path.ismount(DONNEES):
@@ -4904,13 +4917,18 @@ def secours_console() -> None:
     except (SocleErreur, OSError) as x:
         journal(f'dépannage : accès non ouvert : {x}', 'err')
         return
+    try:
+        k = console_clavier(console_clavier(), garder=False)      # celui de la machine si elle est ouverte, sinon celui de la langue
+    except (SocleErreur, OSError, ValueError) as x:
+        k = 'us'
+        journal(f'dépannage : clavier non réglé : {x}', 'err')
     os.makedirs(os.path.dirname(SECOURS_ISSUE), exist_ok=True)
     ecrire_atomique(SECOURS_ISSUE,
                     '\nDÉPANNAGE / REPAIR\n'
                     f'  Compte / account : {m["compte"]}\n'
                     f'  Mot de passe temporaire / temporary password : {m["mot_de_passe"]}   (jusqu\'au redémarrage / until restart)\n'
                     '  Mot de passe root oublié / forgotten root password : socle root-mot-de-passe\n'
-                    '  Clavier / keyboard : socle clavier fr   |   socle clavier us\n'
+                    f'  Clavier / keyboard : {k.upper()}   |   socle clavier fr   |   socle clavier us\n'
                     '  Réinstaller le système, données gardées / reinstall, data kept : socle reinstaller /dev/<disque>\n\n', 0o600)
 
 
@@ -5067,6 +5085,8 @@ def main(argv: list[str]) -> int:
             return 0                             # jamais d'échec : l'arrêt continue toujours
         elif cmd == 'demarrage-choix':
             r = demarrage_choix()
+            if sys.stdout.isatty():                  # tty1 : ce texte resterait sous l'image, et reviendrait au changement de console
+                return 0
         elif cmd == 'demarrage-alertes':
             demarrage_alertes()
             r = {}
@@ -5131,7 +5151,7 @@ def main(argv: list[str]) -> int:
             qui, res = _opt(a, '--auteur', 'ligne de commande'), _opt(a, '--reseaux', '')
             r = _acces().ouvrir(a[0], '--ssh' in a, [x for x in res.split(',') if x], qui, CONSOLE)
         elif cmd == 'acces-fermer':
-            r = _acces().fermer(_opt(a, '--auteur', 'ligne de commande'), expire='--expire' in a)
+            r = _acces().fermer(_opt(a, '--auteur', 'ligne de commande'), expire='--expire' in a, confirmation=CONSOLE)
         elif cmd == 'acces-demarrage':
             r = _acces().demarrage()
         elif cmd == 'ssh-parefeu':

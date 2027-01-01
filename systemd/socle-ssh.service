@@ -9,7 +9,7 @@ Type=notify
 RuntimeDirectory=sshd
 RuntimeDirectoryMode=0755
 ExecStart=/usr/sbin/sshd -D -f /run/socle/ssh/sshd_config
-# arrêt : plus de nouvelle connexion ; les sessions ouvertes vont à leur terme
+# un arrêt seul garde les sessions (relance sur une autre adresse) ; la fermeture de l'accès les coupe ensuite (socle_acces.py)
 KillMode=process
 Restart=on-failure
 RestartSec=2

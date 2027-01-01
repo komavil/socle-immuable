@@ -32,6 +32,7 @@ FOND, TEXTE, PALE, BLANC, RAIL, NUIT = (0x0e, 0x16, 0x1b), (0xe9, 0xec, 0xef), (
 VERT, ORANGE, ROUGE = (0x7c, 0xc1, 0x42), (0xf5, 0xa6, 0x23), (0xff, 0x7b, 0x6b)
 DEFAUT = (0x49, 0xaf, 0xd9)
 KDSETMODE, KD_TEXT, KD_GRAPHICS = 0x4B3A, 0, 1
+ACTIVE = '/sys/class/tty/tty0/active'      # console affichée
 FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO, FBIOGET_FSCREENINFO = 0x4600, 0x4601, 0x4602
 FB_ACTIVATE_NOW, FB_ACTIVATE_FORCE = 0, 128      # linux/fb.h ; champ « activate » de fb_var_screeninfo : octet 84
 MARGE, BARRE = 66, 16
@@ -438,6 +439,7 @@ class EcranGraphique:
         self.d = Dessin(self.fb.l, self.fb.h, marque, polices)
         self.clavier = Clavier(self.fd)
         self.vu, self.console = True, os.path.basename(TTY)
+        self.affichee = self._suivre()
         self._mode(KD_GRAPHICS)
 
     def _mode(self, m: int):
@@ -447,7 +449,7 @@ class EcranGraphique:
     def _devant(self) -> bool:
         """Notre console est-elle celle affichée ? (Alt+F2 : on ne peint pas par-dessus une autre.)"""
         try:
-            with open('/sys/class/tty/tty0/active') as f:
+            with open(ACTIVE) as f:
                 return f.read().strip() == self.console
         except OSError:
             return True
@@ -493,8 +495,35 @@ class EcranGraphique:
     def progression(self, p: dict):
         self._peindre('progression', p)
 
+    def _suivre(self) -> int | None:
+        """Le noyau signale chaque changement de console sur ce fichier (POLLPRI), une fois qu'il a été lu."""
+        try:
+            fd = os.open(ACTIVE, os.O_RDONLY | os.O_CLOEXEC)
+            os.read(fd, 64)
+            return fd
+        except OSError:
+            return None
+
+    def _console_changee(self):
+        """Retour par Alt+F1 : plymouth a laissé la console en mode texte, le noyau y remet donc son texte ; image remise aussitôt."""
+        os.lseek(self.affichee, 0, os.SEEK_SET)
+        self.vu = False
+        if os.read(self.affichee, 64).decode('ascii', 'ignore').strip() == self.console and self.dernier:
+            self._mode(KD_GRAPHICS)
+            self._peindre(*self.dernier)
+
     def touche(self, attente):
-        return self.clavier.touche(attente)
+        fin = time.monotonic() + max(0, attente)
+        while self.affichee is not None and not self.clavier.file:
+            reste = max(0, fin - time.monotonic())
+            pret, _, change = select.select([self.fd], [], [self.affichee], reste)
+            if change:
+                self._console_changee()
+            if pret:
+                break
+            if not change or not reste:
+                return None
+        return self.clavier.touche(max(0, fin - time.monotonic()))
 
     def saisir(self, invite, defaut='', masque=False, attente=600):
         texte, fin = '' if masque else defaut, time.monotonic() + attente

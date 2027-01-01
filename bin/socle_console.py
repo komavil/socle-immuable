@@ -941,7 +941,7 @@ class Console:
             lignes = ['!' + self._acces_texte(a)] + ([self.t('acces_reseaux', v=', '.join(a['reseaux']))] if a.get('reseaux') else [])
             self.e.page(self.t('acces'), lignes + ['', self.t('acces_note')])
             if self.oui(self.saisir(self.t('acces_fermer_q'))):
-                s._acces().fermer(self.qui)
+                s._acces().fermer(self.qui, confirmation=s.CONSOLE)
                 self.message(self.t('acces'), [self.t('acces_ferme')])
             return
         self.e.page(self.t('acces'), [self.t('acces_ferme'), '', self.t('acces_note')])

@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -98,17 +99,202 @@ def test_ouvrir_une_heure_puis_fin(socle, acces, monkeypatch):  # noqa: F811
     assert not acces.etat()['ouvert'] and not acces.etat()['ssh']
     socle.lances.clear()
     assert acces.echeance() and not acces.echeance()              # contrôle de 5 min
-    l = commandes(socle)
-    assert 'systemctl stop socle-ssh.service' in l and not any('terminate-user' in x for x in l)      # sessions en cours gardées
+    assert 'systemctl stop socle-ssh.service' in commandes(socle)
     assert acces.ombre[-2:] == [None, ('22', False, [])] and not Path(socle.RUN, 'ssh').exists()
 
 
-def test_fermer_ferme_les_sessions(socle, acces):  # noqa: F811
+@pytest.fixture
+def groupes(socle, acces, monkeypatch):  # noqa: F811
+    """Groupes de contrôle imités : un signal retire le processus de sa liste, sauf ceux de `tenaces`."""
+    g = types.SimpleNamespace(tues=[], tenaces=set(), base=Path(socle.CGROUPES))
+
+    def poser(nom, *pids):
+        (g.base / nom).mkdir(parents=True, exist_ok=True)
+        (g.base / nom / 'cgroup.procs').write_text(''.join(f'{p}\n' for p in pids))
+
+    def kill(pid, sig):
+        assert sig == signal.SIGKILL
+        g.tues.append(pid)
+        for f in g.base.rglob('cgroup.procs'):
+            f.write_text(''.join(f'{p}\n' for p in f.read_text().split() if int(p) != pid or pid in g.tenaces))
+    g.poser = poser
+    monkeypatch.setattr(acces.os, 'kill', kill)
+    monkeypatch.setattr(acces, '_menu', lambda p: p == 900001)
+    monkeypatch.setattr(acces.signal, 'signal', lambda *a: None)
+    horloge = iter(range(0, 10000))
+    monkeypatch.setattr(acces, 'time', types.SimpleNamespace(time=time.time, monotonic=lambda: next(horloge), sleep=lambda n: None,
+                                                             strftime=time.strftime, localtime=time.localtime))
+    g.poser('socle-ssh.service', 900010, 900011, os.getpid())
+    g.poser('system-getty.slice/getty@tty1.service', 900001, 900020)
+    g.poser('autre.service', 900030)
+    return g
+
+
+@pytest.mark.parametrize('fin', ['demandee', 'duree'])
+def test_fermer_coupe_les_sessions(socle, acces, groupes, fin):  # noqa: F811
+    """N-1 : à la fermeture demandée comme à la fin de la durée, sessions SSH et shell de la console ; ni le menu, ni un autre service."""
     acces.root_mot_de_passe(MDP, 'admin', socle.CONSOLE)
-    acces.ouvrir('8h', False, (), 'admin', socle.CONSOLE)
-    assert not acces.etat()['ssh'] and ('22', True, []) not in acces.ombre
-    acces.fermer('admin')
-    assert 'loginctl terminate-user root' in commandes(socle) and acces.ouvert_depuis_demarrage()
+    acces.ouvrir('1h', True, (), 'admin', socle.CONSOLE)
+    assert not groupes.tues
+    acces.fermer('admin', expire=fin == 'duree', confirmation=socle.CONSOLE)
+    assert sorted(groupes.tues) == [900010, 900011, 900020] and acces.ouvert_depuis_demarrage()
+    assert socle.alertes[-1][1] == 'ok' and not acces._sessions(acces.SSH + acces.CONSOLES)
+
+
+def test_jamais_annonce_ferme_avec_une_session(socle, acces, groupes):  # noqa: F811
+    acces.root_mot_de_passe(MDP, 'admin', socle.CONSOLE)
+    acces.ouvrir('permanent', True, (), 'admin', socle.CONSOLE)
+    groupes.tenaces = {900010}
+    with pytest.raises(socle.SocleErreur, match='pas entièrement fermé'):
+        acces.fermer('admin', confirmation=socle.CONSOLE)
+    assert socle.alertes[-1][:2] == ('socle-acces', 'danger') and not any('accès système fermé' in x for x in socle.journaux)
+    assert acces._garde()['permanent'] is None and acces.ombre[-2:] == [None, ('22', False, [])]
+    groupes.tenaces = set()                                         # contrôle de 5 min : nouvel essai, puis plus rien
+    assert acces.echeance() and socle.alertes[-1][:2] == ('socle-acces', 'ok') and not acces.echeance()
+    shutil.rmtree(groupes.base)                                     # illisible : non vérifié, donc pas « fermé »
+    with pytest.raises(socle.SocleErreur, match='non contrôlées'):
+        acces.fermer('admin', confirmation=socle.CONSOLE)
+
+
+def test_passage_a_la_console_seule_coupe_ssh(socle, acces, groupes):  # noqa: F811
+    acces.root_mot_de_passe(MDP, 'admin', socle.CONSOLE)
+    acces.ouvrir('1h', True, (), 'admin', socle.CONSOLE)
+    acces.ouvrir('1h', False, (), 'admin', socle.CONSOLE)
+    assert sorted(groupes.tues) == [900010, 900011]
+
+
+def _systemd_utilisateur() -> bool:
+    return bool(shutil.which('systemd-run')) and subprocess.run(['systemctl', '--user', 'show', '-P', 'Version'], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not _systemd_utilisateur(), reason='systemd de l\'utilisateur absent')
+def test_sessions_coupees_pour_de_bon(socle, monkeypatch):  # noqa: F811
+    """Vraie unité en KillMode=process : son arrêt laisse la session, la coupure la tue."""
+    A, u = socle._acces(), f'essai-socle-{os.getpid()}.service'
+    monkeypatch.setattr(A.signal, 'signal', lambda *a: None)
+    subprocess.run(['systemd-run', '--user', '--quiet', f'--unit={u}', '-p', 'KillMode=process', 'sh', '-c', 'setsid sleep 300 & exec sleep 300'], check=True)
+    g = subprocess.run(['systemctl', '--user', 'show', '-P', 'ControlGroup', u], capture_output=True, text=True).stdout.strip()
+    monkeypatch.setattr(socle, 'CGROUPES', os.path.dirname(f'/sys/fs/cgroup{g}'))
+    try:
+        for _ in range(100):
+            if len(A._sessions((u,))) >= 2:
+                break
+            time.sleep(0.05)
+        subprocess.run(['systemctl', '--user', 'stop', u], check=True)
+        assert len(A._sessions((u,))) == 1
+        assert A._couper_sessions((u,)) == 0 and not A._sessions((u,))
+    finally:
+        subprocess.run(['systemctl', '--user', 'kill', '--signal=KILL', u], capture_output=True)
+
+
+def test_menu_de_la_console_reconnu(socle, tmp_path):  # noqa: F811
+    """Seul compte le processus lancé par systemd : un shell de root qui relance le menu, ou un reste détaché, reste une session."""
+    A = socle._acces()
+    for pid, parent, nom, args in ((10, 1, 'python3', 'python3 /usr/sbin/socle console'), (11, 10, 'nft', 'nft list'), (20, 1, 'login', 'login -p -- root'),
+                                   (21, 20, 'bash', '-bash'), (22, 21, 'python3', 'python3 /usr/sbin/socle console'), (30, 1, 'sh (x) y', 'sh'),
+                                   (40, 1, 'agetty', 'agetty tty2')):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / 'stat').write_text(f'{pid} ({nom}) S {parent} {pid} {pid} 0')
+        (tmp_path / str(pid) / 'cmdline').write_bytes(args.replace(' ', '\0').encode() + b'\0')
+    assert [p for p in (10, 11, 20, 21, 22, 30, 40, 99) if A._menu(p, str(tmp_path))] == [10, 11, 40]
+
+
+def test_ssh_se_rouvre_apres_une_fermeture(socle, acces):  # noqa: F811
+    """D29 : systemd efface /run/sshd à l'arrêt du service, et « sshd -t » l'exige."""
+    acces.root_mot_de_passe(MDP, 'admin', socle.CONSOLE)
+    for _ in range(2):
+        socle.lances.clear()
+        acces.ouvrir('1h', True, (), 'admin', socle.CONSOLE)
+        l = commandes(socle)
+        assert l.index('install -d -m 0755 /run/sshd') < next(i for i, x in enumerate(l) if x.startswith('/usr/sbin/sshd -t'))
+        acces.fermer('admin', confirmation=socle.CONSOLE)
+
+
+def test_retour_sur_la_console_remet_l_image(graphique, monkeypatch, tmp_path):
+    """D30 : Alt+F2 puis Alt+F1 entre deux passages ; l'image revient sans attendre une touche ni le rafraîchissement."""
+    active = tmp_path / 'active'
+    active.write_text('tty1\n')
+    monkeypatch.setattr(graphique, 'ACTIVE', str(active))
+    monkeypatch.setattr(graphique, 'Clavier', lambda fd: types.SimpleNamespace(file=b'', touche=lambda a: 'x', rendre=lambda: None))
+    e = graphique.EcranGraphique.__new__(graphique.EcranGraphique)
+    e.fd, e.console, e.clavier, e.vu, e.dernier, peints, modes = 0, 'tty1', graphique.Clavier(0), True, ('accueil', {}), [], []
+    e.affichee = e._suivre()
+    e._mode, e._peindre = modes.append, lambda *q: peints.append((q, e.vu))
+    suite = iter([([], [], [e.affichee]), ([], [], [e.affichee]), ([], [], [])])
+    noms = iter(['tty2\n', 'tty1\n'])
+
+    def select(r, w, x, t):
+        v = next(suite)
+        if v[2]:
+            active.write_text(next(noms))
+        return v
+    monkeypatch.setattr(graphique.select, 'select', select)
+    assert e.touche(60) is None
+    assert peints == [(('accueil', {}), False)] and modes == [graphique.KD_GRAPHICS]
+    os.close(e.affichee)
+
+
+def test_resultat_du_choix_jamais_ecrit_sur_la_console(socle, monkeypatch, capsys):  # noqa: F811
+    monkeypatch.setattr(socle, 'demarrage_choix', lambda: {'resultat': 'dernière'})
+    assert socle.main(['demarrage-choix']) == 0 and 'dernière' in capsys.readouterr().out
+    monkeypatch.setattr(socle.sys.stdout, 'isatty', lambda: True, raising=False)
+    assert socle.main(['demarrage-choix']) == 0 and not capsys.readouterr().out
+
+
+@pytest.mark.parametrize('choisi, attendu', [('us', 'us'), ('', 'fr')])
+def test_clavier_du_depannage(socle, acces, monkeypatch, tmp_path, choisi, attendu):  # noqa: F811
+    poses = []
+    monkeypatch.setattr(socle, 'etat_initramfs', lambda: {'secours': '1'})
+    monkeypatch.setattr(socle, 'SECOURS_ISSUE', str(tmp_path / 'issue.d/secours.issue'))
+    monkeypatch.setattr(socle, 'console_langue', lambda: 'fr')
+    monkeypatch.setattr(socle._clavier(), 'poser', lambda n: poses.append(n) or True)
+    if choisi:
+        socle._clavier().ecrire(socle.CONF, choisi)
+    socle.secours_console()
+    assert poses == [attendu] and f'keyboard : {attendu.upper()} ' in Path(socle.SECOURS_ISSUE).read_text()
+
+
+def test_auteur_verifie_par_root_dans_l_audit(socle, acces):  # noqa: F811
+    """N-8 : le nom écrit est celui de la confirmation, pas celui que donne le service ; fermer reste possible sans confirmation, et c'est dit."""
+    audit = lambda: [json.loads(l) for l in Path(socle.CONSOLE_AUDIT).read_text().splitlines()][-1]  # noqa: E731
+    socle.VERIFICATEUR = lambda u, secret, ctx: (u, secret) == ('alice', 'bon')
+    c = {'machine': 'noeud-01a', 'utilisateur': 'alice', 'secret': 'bon'}
+    acces.root_mot_de_passe(MDP, 'bob', c)
+    assert audit()['qui'] == 'alice'
+    acces.cles_definir([], 'bob', c)
+    assert audit()['qui'] == 'alice'
+    assert acces.ouvrir('1h', False, (), 'bob', c)['par'] == 'alice'
+    assert audit()['qui'] == 'alice' and 'alice' in socle.alertes[-1][2] and 'bob' not in socle.alertes[-1][2]
+    acces.fermer('bob')
+    assert audit()['qui'] == 'auteur non vérifié (bob)' and 'auteur non vérifié (bob)' in socle.alertes[-1][2]
+    acces.fermer('console (root)', confirmation=socle.CONSOLE)
+    assert audit()['qui'] == 'console (root)'
+
+
+def test_mot_de_passe_commun_nom_seulement_transmis(socle, acces, reinit):  # noqa: F811
+    """Vérificateur à mot de passe commun : aucun écrit de root ne présente le nom comme vérifié ; même phrase en anglais."""
+    from test_messages import M
+    socle.VERIFICATEUR = lambda u, secret, ctx: secret == 'bon'
+    socle.VERIFICATEUR.secret_partage = True
+    nom = 'b' * 64
+    c, dit = {'machine': 'noeud-01a', 'utilisateur': nom, 'secret': 'bon'}, f"mot de passe de l'appliance confirmé, nom transmis par l'application : {nom}"
+    acces.root_mot_de_passe(MDP, 'x', c)
+    assert acces.ouvrir('1h', False, (), 'x', c)['par'] == dit
+    assert f'par {dit} : console, jusqu' in socle.alertes[-1][2]
+    a = M.en(socle.alertes[-1][2])
+    assert a.startswith(f'system access opened by appliance password confirmed, name given by the application: {nom}: console, until ')
+    assert M.en(dit) == f'appliance password confirmed, name given by the application: {nom}'
+    acces.reinitialiser('donnees', 'x', c)
+    assert json.loads(Path(socle.CONF, 'reinit.json').read_text())['par'] == dit
+    lignes = [json.loads(l)['qui'] for l in Path(socle.CONSOLE_AUDIT).read_text().splitlines()]
+    assert lignes[-3:] == [dit] * 3
+    assert not [x for x in socle.journaux if nom in x and 'nom transmis' not in x]
+
+
+def test_reinitialisation_au_nom_verifie(socle, acces, reinit):  # noqa: F811
+    socle.VERIFICATEUR = lambda u, secret, ctx: (u, secret) == ('alice', 'bon')
+    acces.reinitialiser('donnees', 'bob', {'machine': 'noeud-01a', 'utilisateur': 'alice', 'secret': 'bon'})
+    assert json.loads(Path(socle.CONF, 'reinit.json').read_text())['par'] == 'alice'
 
 
 def test_jusqu_a_desactivation_reprise_au_demarrage(socle, acces):  # noqa: F811
@@ -339,6 +525,30 @@ def test_depannage_redefinit_root_sans_l_ancien(socle, partition, monkeypatch): 
     assert len([a for a in socle.alertes if a[0] == 'socle-root-depannage']) == 1
 
 
+def test_depannage_partition_deja_montee(socle, partition, monkeypatch):  # noqa: F811
+    """N-5 : l'initramfs de dépannage l'a déjà montée en lecture seule ; un second montage en écriture est refusé (EBUSY)."""
+    A, modes, vrai = socle._acces(), [], socle.run
+
+    def run(argv, **k):
+        if argv[0] == 'mount':
+            raise socle.SocleErreur('mount : /dev/sda10 already mounted or mount point busy')
+        return vrai(argv, **k)
+    monkeypatch.setattr(socle, 'run', run)
+    monkeypatch.setattr(socle, '_remonter', modes.append)
+    monkeypatch.setattr(socle, 'etat_initramfs', lambda: {'secours': '1'})
+    stat = os.stat
+    monkeypatch.setattr(A.os, 'stat', lambda p, *a, **k: types.SimpleNamespace(st_rdev=stat(socle.CONF).st_dev) if p == '/dev/sda10' else stat(p, *a, **k))
+    assert A.root_depannage(MDP)['partition'] == '/dev/sda10' and modes == ['rw', 'ro']
+    assert A._bon(MDP, json.loads(Path(socle.CONF, 'sceaux', A.SCEAU).read_text())['empreinte'])
+
+
+def test_commandes_ssh_sans_terminal_journalisees():
+    """N-4 : pam_tty_audit ne voit pas « ssh root@machine commande » ; la règle d'auditd, si, et seulement pour qui s'est connecté en root."""
+    t = (ICI / 'construction/integrer.sh').read_text()
+    assert '-a always,exit -F arch=$b -S execve,execveat -F auid=0 -k socle-root' in t and 'etc/audit/rules.d/socle.rules' in t
+    assert 'UsePAM yes' in (ICI / 'bin/socle_acces.py').read_text()       # pam_loginuid pose auid
+
+
 def test_installation_pose_le_mot_de_passe_sans_alerte(socle, partition):  # noqa: F811
     A = socle._acces()
     A.root_installation('/dev/sda10', MDP)
@@ -397,6 +607,19 @@ def test_reinit_au_demarrage_suivant(socle, acces, reinit, choix):  # noqa: F811
     acces.alertes()
     acces.alertes()
     assert len([a for a in socle.alertes if a[0] == 'socle-reinit']) == 1
+
+
+def test_reinit_donnees_ne_laisse_rien(socle, acces, reinit):  # noqa: F811
+    """N-2 : fichiers cachés d'une écriture coupée, dossiers persistants d'une version précédente ; ceux d'aujourd'hui restent, vides."""
+    d, p = Path(socle.DONNEES), Path(socle.DONNEES, 'persiste')
+    actuel = Path(f'{p}{reinit.persiste}')
+    for f in (d / 'socle/.socle-abcd', p / 'etc/ancien/secret', p / '.cache', actuel / 'base.sqlite'):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('secret')
+    acces.reinitialiser('donnees', 'admin', socle.CONSOLE)
+    assert acces.reinit_appliquer()['resultat'] == 'fait'
+    assert not [f for f in p.rglob('*') if f.is_file()] and actuel.is_dir() and not (p / 'etc').exists()
+    assert not (d / 'socle/.socle-abcd').exists()
 
 
 def test_reinit_ne_suit_pas_un_lien(acces, tmp_path):

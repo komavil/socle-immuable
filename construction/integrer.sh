@@ -111,13 +111,18 @@ chroot "$R" systemctl enable socle-sain.service socle-integrite.timer socle-regl
   socle-config-arret.service socle-config-choix.service socle-config-alertes.service socle-config-controle.timer \
   socle-console-reprise.service socle-console-suite.service \
   socle-etapes.service socle-etapes-arret.service socle-acces.service socle-reinit.service
-# commandes des sessions de root (accès système) journalisées puis renvoyées au syslog
+# commandes des sessions de root (accès système) journalisées puis renvoyées au syslog. pam_tty_audit ne voit que les sessions avec terminal :
+# « ssh root@machine commande » et sftp passent par la règle d'auditd. auid (pam_loginuid) : 0 pour qui s'est connecté en root, absent pour un service
 if [ -f "$R/etc/pam.d/common-session" ] && ! grep -q pam_tty_audit "$R/etc/pam.d/common-session"; then
   echo "session optional pam_tty_audit.so disable=* enable=root" >> "$R/etc/pam.d/common-session"
 fi
 if [ -f "$R/etc/audit/plugins.d/syslog.conf" ]; then
   sed -i 's/^active = .*/active = yes/' "$R/etc/audit/plugins.d/syslog.conf"
   chroot "$R" systemctl enable auditd.service >/dev/null 2>&1 || true
+  install -d -m 0750 "$R/etc/audit/rules.d"
+  arches=b64; [ "$(chroot "$R" dpkg --print-architecture)" != amd64 ] || arches="b64 b32"
+  for b in $arches; do echo "-a always,exit -F arch=$b -S execve,execveat -F auid=0 -k socle-root"; done > "$R/etc/audit/rules.d/socle.rules"
+  chmod 0640 "$R/etc/audit/rules.d/socle.rules"
 fi
 # version de l'image (sysupdate : %A ; attestation)
 if [ "$SEUL" = 1 ]; then

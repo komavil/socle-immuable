@@ -67,7 +67,7 @@ def charger_ui():
 def socle(tmp_path, monkeypatch):
     s = charger()
     run, conf, donnees, lib, zi = (tmp_path / n for n in ('run', 'run/conf', 'donnees', 'lib', 'zoneinfo'))
-    for d in (conf, donnees / 'socle', lib, zi / 'Europe'):
+    for d in (conf, donnees / 'socle', lib, zi / 'Europe', tmp_path / 'cgroup'):
         d.mkdir(parents=True)
     (zi / 'Europe' / 'Paris').write_text('TZif')
     (zi / 'UTC').write_text('TZif')
@@ -87,7 +87,7 @@ def socle(tmp_path, monkeypatch):
                  'CONFIG_DERNIERE': f'{e}/config.derniere', 'CONSOLE_ESSAI': f'{e}/console-essai.json',
                  'CONSOLE_AUDIT': f'{e}/console-audit.jsonl', 'CONSOLE_TMP': f'{run}/console',
                  'CONSOLE_ECHECS': f'{run}/console-echecs.json', 'ZONEINFO': str(zi),
-                 'CHOIX': f'{run}/choix-config'}.items():
+                 'CHOIX': f'{run}/choix-config', 'CGROUPES': str(tmp_path / 'cgroup')}.items():
         monkeypatch.setattr(s, k, v)
     vrai_ismount = os.path.ismount
     monkeypatch.setattr(s.os.path, 'ismount', lambda p: p in (str(conf), str(donnees)) or vrai_ismount(p))

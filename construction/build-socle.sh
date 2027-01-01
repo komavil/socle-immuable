@@ -79,12 +79,17 @@ gpg_signer() {   # $1 = fichier, $2 = signature ; phrase de passe au clavier, ou
     runuser -u "$SUDO_USER" -- gpg --homedir "$SIGN" --yes --pinentry-mode loopback --detach-sign --output "$2" "$1"
   fi
 }
+# empreinte de la clé d'un fichier ; rien s'il en contient plusieurs : gpgv les accepterait toutes, une seule serait relue
+empreinte_cle() {   # $1 = trousseau vide, $2 = fichier
+  gpg --homedir "$1" --batch --no-options --show-keys --with-colons "$2" 2>/dev/null \
+    | awk -F: '$1 == "pub" || $1 == "sec" { n++ } $1 == "fpr" && !e { e = $10 } END { if (n == 1) print e }' || true
+}
 # empreintes des clés acceptées, en texte : un changement de clé se lit dans une relecture (cles/EMPREINTES)
 if [ "$CLES" = "$RACINE/cles" ]; then
   GH="$(mktemp -d)"      # trousseau vide : gpg échoue sinon quand root n'a pas de dossier ~/.gnupg
   for k in "$CLES"/*.gpg; do
-    e="$(gpg --homedir "$GH" --batch --no-options --show-keys --with-colons "$k" 2>/dev/null | sed -n 's/^fpr:*\([0-9A-F]*\):*$/\1/p' | head -1 || true)"
-    grep -qx "$e $(basename "$k")" "$CLES/EMPREINTES" || { rm -rf "$GH"; echo "$(basename "$k") : empreinte $e absente de cles/EMPREINTES" >&2; exit 2; }
+    e="$(empreinte_cle "$GH" "$k")"
+    [ -n "$e" ] && grep -qx "$e $(basename "$k")" "$CLES/EMPREINTES" || { rm -rf "$GH"; echo "$(basename "$k") : empreinte « $e » absente de cles/EMPREINTES, ou plusieurs clés dans le fichier" >&2; exit 2; }
   done
   rm -rf "$GH"
   # une appli convertie sans clé ici : son image sera refusée par ce socle, il faudra le reconstruire

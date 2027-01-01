@@ -388,11 +388,12 @@ def ident_support(choix: dict) -> str:
 
 
 def deja_installe(label: str, ident: str) -> str | None:
-    """Partition de configuration d'un disque déjà installé depuis ce même support, ou None."""
+    """Partition de configuration d'un disque déjà installé depuis ce même support, ou None. Rien n'est écrit sur ce disque, pas même
+    le rejeu de son journal (noload) : personne n'a encore donné son accord."""
     p = subprocess.run(['blkid', '-c', '/dev/null', '-t', f'LABEL={label}-CONF', '-o', 'device'], capture_output=True, text=True)
     for dev in p.stdout.split():
         with tempfile.TemporaryDirectory() as m:
-            if subprocess.run(['mount', '-o', 'ro', dev, m], capture_output=True).returncode:
+            if subprocess.run(['mount', '-t', 'ext4', '-o', 'ro,noload,noexec,nosuid,nodev', dev, m], capture_output=True).returncode:
                 continue
             try:
                 d = json.loads(socle.lire(os.path.join(m, MARQUE), '{}') or '{}')

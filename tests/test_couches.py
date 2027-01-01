@@ -1762,3 +1762,16 @@ def test_depannage_ne_touche_aucun_disque_avant_la_reponse(tmp_path, reponses, a
     assert p.stdout == f'conf={attendu}\n', p
     e = ecran.read_text()
     assert '1. /dev/b1' in e and '2. /dev/b2' in e and 'aucun disque ouvert / repair console' in e
+
+
+def test_disque_existant_jamais_ecrit_avant_l_accord(pose, monkeypatch):
+    """N-6 : un montage « ro » d'ext4 rejoue le journal, donc écrit ; « noload » l'interdit (ext4(5))."""
+    faits, I = [], pose.I
+
+    def run(a, **k):
+        faits.append(a)
+        return subprocess.CompletedProcess(a, 1 if a[0] == 'mount' else 0, '/dev/sdz3\n', '')
+    monkeypatch.setattr(I.subprocess, 'run', run)
+    assert I.deja_installe('ESSAI', 'x') is None
+    m = [a for a in faits if a[0] == 'mount']
+    assert len(m) == 1 and set('ro,noload,noexec,nosuid,nodev'.split(',')) == set(m[0][m[0].index('-o') + 1].split(','))

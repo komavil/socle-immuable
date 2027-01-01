@@ -293,6 +293,21 @@ def test_flux_reutilisable_sans_droit_decriture():
     assert list(w['socle']['jobs']) == ['construire', 'signer']
 
 
+def test_deux_cles_dans_un_fichier_refusees(tmp_path):
+    """N-3 : gpgv accepte toutes les clés d'un trousseau ; une seconde clé, derrière la bonne, n'était pas vue."""
+    t = (ICI / 'construction/build-socle.sh').read_text()
+    f = 'empreinte_cle() {' + t.split('empreinte_cle() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
+    assert 'e="$(empreinte_cle "$GH" "$k")"' in t and '[ -n "$e" ] && grep -qx' in t
+    une, deux = ICI / 'cles/socle.gpg', tmp_path / 'deux.gpg'
+    deux.write_bytes(une.read_bytes() + (ICI / 'cles/kyslog.gpg').read_bytes())
+    (tmp_path / 'gh').mkdir(mode=0o700)
+
+    def lire(k):
+        return subprocess.run(['bash', '-c', 'set -euo pipefail\n' + f + 'empreinte_cle "$1" "$2"', 'x', str(tmp_path / 'gh'), str(k)],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    assert f'{lire(une)} socle.gpg' in (ICI / 'cles/EMPREINTES').read_text().splitlines() and lire(deux) == ''
+
+
 def test_empreintes_des_cles_publiques(tmp_path):
     """cles/EMPREINTES (texte, lisible dans une relecture) correspond à chaque clé rangée ; aucune clé privée."""
     lignes = dict(reversed(l.split()) for l in (ICI / 'cles/EMPREINTES').read_text().splitlines())
@@ -300,5 +315,6 @@ def test_empreintes_des_cles_publiques(tmp_path):
     assert {f.name for f in fichiers} == set(lignes) and {'socle.gpg', 'kyslog.gpg'} <= set(lignes)
     for f in fichiers:
         p = subprocess.run(['gpg', '--homedir', str(tmp_path), '--batch', '--no-options', '--show-keys', '--with-colons', str(f)], capture_output=True, text=True).stdout
+        assert sum(l.startswith('pub:') for l in p.splitlines()) == 1, f.name
         assert next(l.split(':')[9] for l in p.splitlines() if l.startswith('fpr')) == lignes[f.name]
         assert b'PRIVATE' not in f.read_bytes() and 'sec:' not in p
