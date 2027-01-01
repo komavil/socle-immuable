@@ -2,7 +2,7 @@
 
 Tables ecran/claviers/*.bmap, au format binaire de « loadkeys -b » (recette : docs/technique.md, « Clavier de la console ») : posées dans le
 noyau par KDSKBENT (ioctl_console(2)), sans le paquet kbd. Le choix est un mot, « fr » ou « us », sur la partition de configuration ; toute
-autre valeur est ignorée."""
+autre valeur est ignorée. Sans choix : disposition de la langue de l'appliance."""
 import fcntl
 import os
 import struct
@@ -47,13 +47,18 @@ def poser(nom: str, tty: str = '/dev/tty1') -> bool:
         os.close(fd)
 
 
+def de_langue(langue: str) -> str:
+    return 'fr' if langue == 'fr' else 'us'
+
+
 def lire(conf: str) -> str:
+    """Disposition choisie ; vide : personne n'a encore choisi."""
     try:
         with open(os.open(os.path.join(conf, FICHIER), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding='ascii') as f:
             v = f.read(8).strip()
-        return v if v in CLAVIERS else 'us'
+        return v if v in CLAVIERS else ''
     except (OSError, ValueError):
-        return 'us'
+        return ''
 
 
 def ecrire(conf: str, nom: str) -> None:

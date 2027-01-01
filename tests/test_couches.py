@@ -916,11 +916,11 @@ def test_tables_de_clavier(tmp_path):
         t = {(c, k): v for c, k, v in C.table(nom, str(ICI / 'ecran/claviers'))}
         assert chr(t[0, 30] & 0xff) == a and chr(t[0, 2] & 0xff) == un and len(t) == 16 * 128
         assert t[0, 28] == 0x201 and t[0, 103] == 0x603                                          # Entrée, flèche haute
-    assert C.lire(str(tmp_path)) == 'us'
+    assert C.lire(str(tmp_path)) == '' and [C.de_langue(l) for l in ('fr', 'en', '')] == ['fr', 'us', 'us']
     C.ecrire(str(tmp_path), 'fr')
     assert C.lire(str(tmp_path)) == 'fr'
     (tmp_path / 'clavier').write_text('../x')
-    assert C.lire(str(tmp_path)) == 'us'
+    assert C.lire(str(tmp_path)) == ''
     with pytest.raises(ValueError):
         C.ecrire(str(tmp_path), 'de')
     assert C.poser('fr', str(tmp_path / 'absent')) is False

@@ -3754,11 +3754,12 @@ def _clavier():
     return socle_clavier
 
 
-def console_clavier(nom: str | None = None, garder: bool = True) -> str:
-    """Disposition du clavier de la console : celle gardée sur la partition de configuration, ou `nom`, posée tout de suite et gardée."""
+def console_clavier(nom: str | None = None, garder: bool = True, langue: str | None = None) -> str:
+    """Disposition du clavier de la console : celle choisie, gardée sur la partition de configuration, sinon celle de la langue (`langue` : déjà
+    connue de l'appelant). Avec `nom` : posée tout de suite et gardée."""
     c = _clavier()
     if nom is None:
-        return c.lire(CONF)
+        return c.lire(CONF) or c.de_langue(langue or console_langue())
     if nom not in c.CLAVIERS:
         raise SocleErreur('clavier : fr ou us')
     if not c.poser(nom):

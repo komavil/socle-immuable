@@ -54,13 +54,14 @@ jobs:
           V: ${{ inputs.version }}
         run: |
           for a in amd64 arm64; do (cd "dist/$a" && sha256sum --quiet -c SHA256SUMS && grep -qx "ARCH=$a" socle.env); done
+          # un trousseau neuf par signature : gpg-agent réécrit la clé importée à la première, et la suivante peut échouer (« Corrupted protection »)
           export GNUPGHOME="$RUNNER_TEMP/trousseau"
-          install -d -m 0700 "$GNUPGHOME"
-          printf '%s' "$CLE" | gpg --batch --import
           for a in amd64 arm64; do
+            install -d -m 0700 "$GNUPGHOME"
+            printf '%s' "$CLE" | gpg --batch --import
             printf '%s' "$PHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --output "dist/$a/SHA256SUMS.gpg" "dist/$a/SHA256SUMS"
+            gpgconf --kill all; rm -rf "$GNUPGHOME"
           done
-          gpgconf --kill all; rm -rf "$GNUPGHOME"
           for a in amd64 arm64; do
             gpgv --keyring "$PWD/cles/socle.gpg" "dist/$a/SHA256SUMS.gpg" "dist/$a/SHA256SUMS"
             (cd "dist/$a" && tar -cf "entetes-noyau-$V.tar" "entetes-noyau-$V" && rm -rf "entetes-noyau-$V")

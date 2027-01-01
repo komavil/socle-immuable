@@ -662,9 +662,59 @@ def test_clavier_change_depuis_le_menu_et_garde(socle, monkeypatch):
     _, c = console(socle, ['K', 'Q'])
     with pytest.raises(charger_ui().Deconnexion):
         c.menu()
-    assert poses == ['fr'] and socle.console_clavier() == 'fr' and 'Clavier : FR' in c.e.texte()
+    assert poses == ['us'] and 'Clavier (actuel : FR)' in c.e.texte() and 'Clavier (actuel : US)' in c.e.texte()
     with pytest.raises(socle.SocleErreur):
         socle.console_clavier('de')
+
+
+def signer(socle, langue):
+    f = socle.t / 'langue.json'
+    f.write_text(json.dumps({'app': 'essai', 'langue': langue, 'identite': IDENTITE}))
+    socle.config_enregistrer(str(f), 'essai', 'essai')
+
+
+def test_clavier_deduit_de_la_langue_tant_que_personne_n_a_choisi(socle):
+    fichier = Path(socle.CONF, 'clavier')
+    for langue, attendu in (('fr', 'fr'), ('en', 'us')):
+        signer(socle, langue)
+        assert socle.console_langue() == langue and socle.console_clavier() == attendu and not fichier.exists()
+    for choix in ('fr', 'us'):                                                   # un choix enregistré ne suit plus la langue
+        socle._clavier().ecrire(socle.CONF, choix)
+        for langue in ('fr', 'en'):
+            signer(socle, langue)
+            assert socle.console_clavier() == choix
+
+
+@pytest.mark.parametrize('choisi, poses_attendues, clavier', [('', ['us'], 'us'), ('fr', [], 'fr')])
+def test_premier_demarrage_langue_ecrite_apres_la_console(socle, monkeypatch, choisi, poses_attendues, clavier):
+    """OVA en anglais : la console démarre avant que l'appli ait signé sa première configuration."""
+    poses = []
+    monkeypatch.setattr(socle._clavier(), 'poser', lambda n: poses.append(n) or True)
+    for p in (Path(socle.CONF) / 'gen').glob('*'):
+        p.unlink()
+    if choisi:
+        socle._clavier().ecrire(socle.CONF, choisi)
+    _, c = console(socle, ['ENTREE'])
+    assert c.a_relire and (c.langue, c.clavier) == ('fr', 'fr')
+    signer(socle, 'en')
+    assert c.accueil()
+    assert not c.a_relire and (c.langue, c.clavier) == ('en', clavier) and poses == poses_attendues
+    assert Path(socle.CONF, 'clavier').exists() is bool(choisi)
+
+
+def test_chiffres_sans_maj_en_clavier_francais(socle):
+    _, c = console(socle, ['à', 'é'])
+    assert c.choisir('T', [('1', 'un'), ('2', 'deux')]) == '2'
+    c.clavier, c.e.suite = 'us', ['é', '1']
+    assert c.choisir('T', [('1', 'un'), ('2', 'deux')]) == '1'
+
+
+def test_accueil_touches_avec_l_etat_actuel(socle):
+    ui, c = console(socle, [])
+    for langue, attendu in (('fr', 'K : clavier (actuel : FR)    L : langue (actuelle : français)'), ('en', 'K: keyboard (now: FR)    L: language (now: English)')):
+        c.langue = langue
+        assert c.t('autre', k='FR') == attendu
+    assert ui.T['m_clavier'][0].format(k='US') == 'Clavier (actuel : US)' and ui.T['m_langue'][1] == 'Language (now: English)'
 
 
 def test_ecran_reseau_erreur_affichee_rien_change(socle, monkeypatch):

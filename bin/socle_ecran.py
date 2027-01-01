@@ -300,7 +300,8 @@ class Dessin:
         larg = t.p.largeur('moyen', a['bouton']) + 64
         t.pastille(MARGE, bas, larg, 56, self.c)
         t.texte(MARGE + 32, bas + 13, a['bouton'], 'moyen', lisible(self.c))
-        t.texte(MARGE + larg + 28, bas + 14, a['autre'], 'texte', TEXTE)
+        cote = MARGE + larg + 28 + t.p.largeur('texte', a['autre']) <= self.l - 16           # sinon sous le bouton (petit écran)
+        t.texte(MARGE + larg + 28 if cote else MARGE, bas + (14 if cote else 68), a['autre'], 'texte', TEXTE)
         self._barre()
 
     def page(self, titre: str, lignes: list[str], pied: str = '', choix: int | None = None, saisie: str | None = None,

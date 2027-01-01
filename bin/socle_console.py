@@ -51,7 +51,7 @@ T = {
     'sans_adresse': ('Aucune adresse : régler le réseau', 'No address: set up the network'),
     'nom_machine': ('Machine', 'Machine'),
     'bouton': ('Entrée : administrer', 'Enter: administer'),
-    'autre': ('L : English    K : clavier {k}', 'L: français    K: {k} keyboard'),
+    'autre': ('K : clavier (actuel : {k})    L : langue (actuelle : français)', 'K: keyboard (now: {k})    L: language (now: English)'),
     'en_service': ('En service', 'In service'),
     'fermee': ('Application fermée', 'Application closed'),
     'demarre': ('Démarrage en cours : {v}', 'Starting: {v}'),
@@ -59,7 +59,6 @@ T = {
     'attend': ('En attente : {v}', 'Waiting for: {v}'),
     'aide_panne': ('Entrée : administrer    Échap : messages du système', 'Enter: administer    Esc: system messages'),
     'maj_cours': ('Mise à jour de {n} : {d} → {v}', 'Updating {n}: {d} → {v}'),
-    'accueil_pied': ('Entrée : se connecter    L : English', 'Enter: log in    L: français'),
     'connexion': ('CONNEXION', 'LOG IN'),
     'compte': ('Compte (root ou administrateur) : ', 'Account (root or administrator): '),
     'secret': ('Mot de passe : ', 'Password: '),
@@ -91,8 +90,8 @@ T = {
     'm_arret': ('Redémarrer ou éteindre', 'Restart or shut down'),
     'm_essai': ('Confirmer ou annuler le réseau à l\'essai', 'Confirm or cancel the network on trial'),
     'm_shell': ('Shell', 'Shell'),
-    'm_clavier': ('Clavier : {k}', 'Keyboard: {k}'),
-    'm_langue': ('Langue : English', 'Language: français'),
+    'm_clavier': ('Clavier (actuel : {k})', 'Keyboard (now: {k})'),
+    'm_langue': ('Langue (actuelle : français)', 'Language (now: English)'),
     'm_quitter': ('Se déconnecter', 'Log out'),
     'pied_menu': ('Chiffre ou flèches + Entrée    Échap : retour', 'Digit or arrows + Enter    Esc: back'),
     'touche': ('Une touche pour continuer', 'Press a key to continue'),
@@ -353,7 +352,9 @@ class EcranCurses(Ecran):
                 self._ligne(y, 2, morceau, attr)
                 y += 1
         if pied:
-            self._ligne(h - 1, 0, (' ' + pied).ljust(larg - 1), bandeau)
+            bas = textwrap.wrap(pied, max(20, larg - 3))[:2]            # trop long pour 80 colonnes : deux lignes
+            for i, l in enumerate(bas):
+                self._ligne(h - len(bas) + i, 0, (' ' + l).ljust(larg - 1), bandeau)
         self.w.refresh()
 
     def _cle(self, k) -> str | None:
@@ -429,7 +430,8 @@ class Console:
         r = s.reglages()['console']
         self.inactivite = r['inactivite_min'] * 60
         self.dernier = time.monotonic()
-        self.clavier = s.console_clavier()
+        self.clavier = s.console_clavier(langue=langue)
+        self.a_relire = not self._configuree()       # premier démarrage : la langue du déploiement n'est peut-être pas encore écrite
         self.panne, self.etape = None, (None, time.monotonic())
 
     # ------------------------------------------------------------------ outils
@@ -552,15 +554,33 @@ class Console:
             elif k == 'ENTREE':
                 return entrees[i][0]
             else:
+                if self.clavier == 'fr':
+                    k = dict(zip('&é"\'(-è_çà', '1234567890')).get(k, k)      # rangée des chiffres sans Maj
                 for cle, _ in entrees:
                     if k.lower() == cle.lower():
                         return cle
 
     # ------------------------------------------------------------------ accueil et connexion
+    def _configuree(self) -> bool:
+        try:
+            return self.s.config_courante()['n'] is not None
+        except Exception:
+            return False
+
+    def _relire(self):
+        """Première configuration écrite après le lancement de la console : sa langue, et le clavier de cette langue si personne n'en a choisi."""
+        if self.a_relire and self._configuree():
+            self.a_relire = False
+            self.langue = self.s.console_langue()
+            voulu = self.s.console_clavier(langue=self.langue)
+            if voulu != self.clavier:
+                self.clavier = self.s.console_clavier(voulu, garder=False)
+
     def accueil(self) -> bool:
         """Écran d'accueil (rafraîchi) ; True quand l'opérateur demande à se connecter. Tant que l'appli n'est pas prête : l'étape en cours
         ou la panne, en clair ; pendant une mise en service : sa progression."""
         while True:
+            self._relire()
             p = self._avancement()
             if p:
                 self.e.progression(p)
@@ -1158,7 +1178,7 @@ def main(s) -> int:
         signal.signal(sg, signal.SIG_IGN)
     os.environ.setdefault('TERM', 'linux')
     langue, ecran = s.console_langue(), None
-    s.console_clavier(s.console_clavier(), garder=False)
+    s.console_clavier(s.console_clavier(langue=langue), garder=False)
     try:
         import socle_ecran
         if not os.path.exists(f'{s.RUN}/ecran-en-panne'):

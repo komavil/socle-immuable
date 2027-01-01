@@ -49,3 +49,11 @@ def test_release_toujours_en_brouillon():
         for l in f.read_text().splitlines():
             if 'gh release create' in l:
                 assert '--draft' in l
+
+
+def test_un_trousseau_neuf_par_signature():
+    """gpg-agent réécrit la clé importée à la première signature ; la suivante, dans le même trousseau, peut échouer (« Corrupted protection »)."""
+    t = (Path(__file__).resolve().parent.parent / '.github/workflows/socle.yml').read_text()
+    boucle = next(b for b in t.split('for a in amd64 arm64; do')[1:] if '--detach-sign' in b).split('\n          done')[0]
+    rangs = [boucle.index(m) for m in ('install -d', '--import', '--detach-sign', 'gpgconf --kill all', 'rm -rf "$GNUPGHOME"')]
+    assert rangs == sorted(rangs) and t.count('--import') == 1

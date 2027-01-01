@@ -696,6 +696,18 @@ def test_dessins_a_toutes_les_resolutions(graphique, l, h):
     assert len(d.t.b) == l * h * 4
 
 
+@pytest.mark.parametrize('l,h', [(640, 480), (800, 600), (1024, 768), (1280, 768), (1920, 1080)])
+@pytest.mark.parametrize('langue', [0, 1])
+def test_touches_de_l_accueil_entieres_a_l_ecran(graphique, monkeypatch, l, h, langue):
+    import socle_console as ui
+    d = graphique.Dessin(l, h, {'app': 'kisk', 'couleur': (1, 2, 3), 'image': None}, graphique.Polices(str(ICI / 'ecran/polices.bin')))
+    autre, fins, vrai = ui.T['autre'][langue].format(k='FR'), [], d.t.texte
+    monkeypatch.setattr(d.t, 'texte', lambda x, y, t, *a, **k: (fins.append((x + d.t.p.largeur('texte', t), y)) if t == autre else None, vrai(x, y, t, *a, **k))[1])
+    d.accueil({'app': 'kisk', 'version': '1', 'invite': 'i', 'urls': ['https://192.0.2.1/'], 'machine': ('Machine', 'm'), 'etat': [('ok', 'ok')],
+               'lignes': [], 'bouton': ui.T['bouton'][langue], 'autre': autre})
+    assert len(fins) == 1 and fins[0][0] <= d.l and fins[0][1] + 28 <= d.h - graphique.BARRE
+
+
 def test_changement_de_resolution(graphique, monkeypatch):
     monkeypatch.setattr(graphique, 'Clavier', lambda fd: types.SimpleNamespace(rendre=lambda: None))
     p = graphique.Polices(str(ICI / 'ecran/polices.bin'))
