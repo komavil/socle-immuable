@@ -1,0 +1,6 @@
+#!/bin/sh
+# Socle « OS immuable » : panne dans l'initramfs, l'écran est rendu au texte.
+PREREQ=""
+case "$1" in prereqs) echo "$PREREQ"; exit 0 ;; esac
+[ ! -e /run/plymouth/pid ] || /usr/bin/plymouth quit
+exit 0

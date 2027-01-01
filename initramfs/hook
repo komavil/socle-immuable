@@ -20,8 +20,32 @@ copy_exec /usr/bin/gpgv /sbin
 mkdir -p "$DESTDIR/conf/conf.d"
 cp /usr/share/initramfs-tools/conf-socle "$DESTDIR/conf/conf.d/socle"
 for m in dm_mod dm_verity squashfs overlay ext4 vfat isofs loop nls_cp437 nls_iso8859_1 nls_utf8 nls_ascii efivarfs \
-	usb_storage uas sd_mod sr_mod cdrom ahci nvme virtio_blk virtio_scsi virtio_pci vmw_pvscsi mptspi mptsas \
+	sha256-ssse3 sha256-ce usb_storage uas sd_mod sr_mod cdrom ahci nvme virtio_blk virtio_scsi virtio_pci vmw_pvscsi mptspi mptsas \
 	hv_storvsc hv_vmbus xhci_pci ehci_pci ohci_pci uhci_hcd; do
 	manual_add_modules "$m"
 done
+# écran dès l'initramfs (scripts/socle, scripts/init-bottom/socle-ecran). Pilotes d'affichage des hyperviseurs et des cartes de gestion
+# (BMC) : chargés ici par udev, l'écran ne change plus de pilote en cours de démarrage. Les autres cartes (i915, amdgpu : micrologiciels
+# lourds) gardent le tampon EFI jusqu'à la racine. Ni logo ni nom ici : l'initramfs est commun à tous les produits
+for m in bochs cirrus qxl virtio-gpu vmwgfx hyperv_drm vboxvideo ast mgag200; do
+	manual_add_modules "$m"
+done
+copy_exec /usr/sbin/plymouthd
+copy_exec /usr/bin/plymouth
+for f in /usr/lib/*/plymouth/script.so /usr/lib/*/plymouth/details.so /usr/lib/*/plymouth/text.so /usr/lib/*/plymouth/renderers/drm.so \
+	/usr/lib/*/plymouth/renderers/frame-buffer.so; do
+	copy_exec "$f"
+done
+mkdir -p "$DESTDIR/usr/share/plymouth/themes"
+cp -r /usr/share/plymouth/themes/socle "$DESTDIR/usr/share/plymouth/themes/"
+# pilotes déjà chargés quand plymouth démarre : pas d'attente d'une carte tardive avant de prendre le tampon EFI
+sed 's/^DeviceTimeout=.*/DeviceTimeout=1/' /usr/share/plymouth/plymouthd.defaults > "$DESTDIR/usr/share/plymouth/plymouthd.defaults"
+# initramfs plus court à charger par le micrologiciel (noir pendant ce temps) : aucun démarrage par le réseau ici. Restent les familles dont
+# dépend une carte de stockage (broadcom, chelsio, qlogic)
+for d in "$DESTDIR"/lib/modules/*/kernel/drivers/net/ethernet/* "$DESTDIR"/lib/modules/*/kernel/drivers/net/usb \
+	"$DESTDIR"/lib/modules/*/kernel/drivers/net/wireless; do
+	case "${d##*/}" in broadcom|chelsio|qlogic) ;; *) rm -rf "$d" ;; esac
+done
+rm -rf "$DESTDIR"/lib/firmware/intel/ice "$DESTDIR"/usr/lib/firmware/intel/ice
+rm -f "$DESTDIR/usr/lib/udev/hwdb.bin" "$DESTDIR/lib/udev/hwdb.bin"
 exit 0

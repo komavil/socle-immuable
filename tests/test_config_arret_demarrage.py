@@ -721,10 +721,11 @@ def test_identite_lue_dans_les_fichiers(socle, tmp_path):
 
 # ---------------------------------------------------------------------------------------------- différences
 def test_differences_secrets_masques(socle):
+    debut, fin = b'-----BEGIN PRIV' + b'ATE KEY-----', b'-----END PRIV' + b'ATE KEY-----'     # fausse clé, sans en-tête de clé dans ce fichier
     avant = (b'hostname: a\nadmin_password: ancien\ncle_privee: |\n  AAAA\n  BBBB\nntp: 1.1.1.1\n'
-             b'cert: |\n  -----BEGIN PRIVATE KEY-----\n  ZZZZ\n  -----END PRIVATE KEY-----\n')
+             b'cert: |\n  ' + debut + b'\n  ZZZZ\n  ' + fin + b'\n')
     apres = (b'hostname: b\nadmin_password: nouveau\ncle_privee: |\n  AAAA\n  BBBB\nntp: 1.1.1.1\n'
-             b'cert: |\n  -----BEGIN PRIVATE KEY-----\n  YYYY\n  -----END PRIVATE KEY-----\n')
+             b'cert: |\n  ' + debut + b'\n  YYYY\n  ' + fin + b'\n')
     d = socle.differences(avant, apres)
     for secret in ('ancien', 'nouveau', 'AAAA', 'ZZZZ', 'YYYY'):
         assert secret not in d

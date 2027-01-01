@@ -9,11 +9,12 @@
 # Réglages en service relus en premier (crochet SOCLE_CONFIG_REELLE de l'appli, 30 s au plus, service arrêté ou non), enregistrés s'ils diffèrent
 # de la dernière version, puis copiés. Les services de l'appli qui changent des réglages sont ordonnés After= cette unité : systemd les arrête
 # avant elle, rien ne change plus après la lecture. Pas d'attente de network-online.target : ces services démarreraient plus tard.
+# dbus.service : le crochet lit les réglages sous le compte du service par systemd-run, qui passe par dbus ; sans cet ordre, dbus était déjà arrêté.
 [Unit]
 Description=Socle immuable : sauvegarde de la configuration avant l'arrêt
 ConditionKernelCommandLine=boot=socle
 ConditionKernelCommandLine=!socle.installateur=1
-After=network.target remote-fs.target nss-lookup.target socle-reglages.service
+After=dbus.service network.target remote-fs.target nss-lookup.target socle-reglages.service
 RequiresMountsFor=/run/socle/conf /var/lib/socle/donnees
 
 [Service]

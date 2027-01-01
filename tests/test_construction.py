@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Scripts de construction : syntaxe, refus avant tout travail. Rien n'est construit."""
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 ICI = Path(__file__).resolve().parents[1]
+CHEMIN = os.environ.get('PATH', '') + ':/usr/sbin:/sbin'
 
 
 @pytest.mark.parametrize('s', ['construction/construire.sh', 'construction/build-socle.sh', 'construction/construire-couche.sh',
@@ -125,3 +127,38 @@ def test_socle_reproductible():
     assert '/var/cache/ldconfig/aux-cache' in t[t.index('apt-get clean\n'):]
     ligne = next(l for l in t.splitlines() if l.startswith('tar -C "$R/var/lib/apt"'))
     assert all(o in ligne for o in ('--sort=name', '--mtime="@$SOURCE_DATE_EPOCH"', '--clamp-mtime'))
+
+
+@pytest.mark.skipif(not all(shutil.which(o, path=CHEMIN) for o in ('xorriso', 'mkfs.vfat', 'mmd', 'mcopy')),
+                    reason='xorriso, dosfstools ou mtools absent')
+def test_iso_demarrable_en_cd_et_en_cle_usb(tmp_path):
+    """Image EFI dans le volume ISO (lecteur CD) et dans la table des partitions (clé USB) ; ajoutée après le volume : refusée."""
+    s = (ICI / 'construction/construire.sh').read_text()
+    fonctions = s[s.index('iso() {'):s.index('controle_paire() {')]
+    arbre = tmp_path / 'arbre'
+    (arbre / 'socle').mkdir(parents=True)
+    (arbre / 'socle/boot.efi').write_bytes(b'MZ' + bytes(4096))
+    (arbre / 'socle/image.raw').write_bytes(os.urandom(3 << 20))
+    uki = tmp_path / 'installateur.efi'
+    uki.write_bytes(b'MZ' + bytes(1 << 20))
+    env = {**os.environ, 'PATH': CHEMIN, 'CHARGEUR': 'boot.efi', 'EFI_ARCH': 'x64'}
+
+    def sh(cmd, *a):
+        return subprocess.run(['bash', '-euc', fonctions + cmd, 'essai', *map(str, a)], env=env, capture_output=True, text=True)
+    bonne = tmp_path / 'bonne.iso'
+    r = sh('iso "$1" ESSAI ESSAI "$2" "$3"', arbre, bonne, uki)
+    assert r.returncode == 0, r.stderr
+    hors = tmp_path / 'hors.iso'
+    efi = tmp_path / 'efi.img'
+    (arbre / 'boot/efiboot.img').rename(efi)
+    subprocess.run(['xorriso', '-as', 'mkisofs', '-quiet', '-append_partition', '2', '0xef', str(efi), '-appended_part_as_gpt', '-e',
+                    '--interval:appended_partition_2:all::', '-no-emul-boot', '-o', str(hors), str(arbre)], check=True, capture_output=True)
+    r = sh('controle_iso "$1"', hors)
+    assert r.returncode == 1 and 'hors du volume ISO' in r.stderr
+
+
+def test_menu_du_chargeur_cache_et_ssh_vsock_ferme():
+    d, i = (ICI / 'bin/socle-disque').read_text(), (ICI / 'construction/integrer.sh').read_text()
+    assert d.count("'timeout 0\\n") == 2 and 'timeout 3' not in d
+    assert 'ln -sf /dev/null "$R/etc/systemd/system-generators/systemd-ssh-generator"' in i and 'blacklist cfg80211' in i
+    assert '"$L/claviers/"' in i and {f.name for f in (ICI / 'ecran/claviers').iterdir()} == {'fr.bmap', 'us.bmap'}

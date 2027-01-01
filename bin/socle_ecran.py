@@ -32,7 +32,8 @@ FOND, TEXTE, PALE, BLANC, RAIL, NUIT = (0x0e, 0x16, 0x1b), (0xe9, 0xec, 0xef), (
 VERT, ORANGE, ROUGE = (0x7c, 0xc1, 0x42), (0xf5, 0xa6, 0x23), (0xff, 0x7b, 0x6b)
 DEFAUT = (0x49, 0xaf, 0xd9)
 KDSETMODE, KD_TEXT, KD_GRAPHICS = 0x4B3A, 0, 1
-FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO = 0x4600, 0x4602
+FBIOGET_VSCREENINFO, FBIOPUT_VSCREENINFO, FBIOGET_FSCREENINFO = 0x4600, 0x4601, 0x4602
+FB_ACTIVATE_NOW, FB_ACTIVATE_FORCE = 0, 128      # linux/fb.h ; champ « activate » de fb_var_screeninfo : octet 84
 MARGE, BARRE = 66, 16
 
 
@@ -220,6 +221,20 @@ class Dessin:
                 out.append('!' + m if avert else m)
         return out
 
+    def _tete(self, app: str, version: str, nb: int) -> bool:
+        """Fond, nom et version de l'accueil ; nb : lignes attendues sous le nom. Rend True quand la place manque (nom plus petit)."""
+        t, serre = self.t, self.h < 700 or nb > (5 if self.h < 800 else 7)
+        self._fond(1.0)
+        p = 'gros' if serre else self._police_nom(app)
+        t.texte(MARGE - 4, self._y(48) + (22 if p == 'nom2' else 0), app, p, BLANC)
+        t.texte(MARGE, self._y(48) + (46 if serre else 100), version, 'texte', PALE)
+        return serre
+
+    def attente(self, version: str = '', lignes: int = 0):
+        """Haut de l'accueil, tout de suite après plymouth : le reste s'y ajoute dès que l'état de la machine est lu."""
+        self._tete(self.m['app'], version, lignes + 2)
+        self._barre()
+
     def progression(self, p: dict):
         """p : app, version, titre (étape en cours, ou phrase claire de l'erreur), part (0 à 1), erreur (bool), lignes (détail), aide."""
         t = self.t
@@ -241,31 +256,27 @@ class Dessin:
         self._barre(p.get('part', 0), ROUGE if p.get('erreur') else None)
 
     def accueil(self, a: dict):
-        """a : app, version, invite, urls, machine (titre, nom), etat [(niveau, texte)], lignes, bouton, autre."""
-        t, lignes = self.t, self._replier(a.get('lignes') or [], 'mono', self.l - 2 * MARGE)
+        """a : app, version, invite, urls, machine (titre, nom), etat [(niveau, texte)], lignes [(libellé, valeur)], bouton, autre."""
+        t, lignes = self.t, a.get('lignes') or []
         bas = self.h - 128
-        serre = self.h < 700 or len(lignes) + 2 * len(a['etat']) > 7 or len(a['urls']) > 2
-        self._fond(.3 if lignes else 1.0)
-        p = 'gros' if serre else self._police_nom(a['app'])
-        t.texte(MARGE - 4, self._y(48) + (22 if p == 'nom2' else 0), a['app'], p, BLANC)
-        t.texte(MARGE, self._y(48) + (46 if serre else 100), a['version'], 'texte', PALE)
+        serre = self._tete(a['app'], a['version'], len(lignes) + 2 * len(a['etat']) + (9 if len(a['urls']) > 2 else 0))
+        im = self.m.get('image')
+        libre = max(430, self.l - im[0] - MARGE - 16) if im else self.l - 2 * MARGE      # rien ne passe sur le logo
         y = self._y(48) + (90 if serre else 192)
         t.texte(MARGE, y, a['invite'], 'texte', PALE)
         y += 30
         for u in a['urls'][:4]:
-            gros = not serre and t.p.largeur('gros', u) < self.l - 2 * MARGE
-            t.texte(MARGE, y, u, 'gros' if gros else 'moyen', BLANC, self.l - 2 * MARGE)
+            gros = not serre and t.p.largeur('gros', u) < libre
+            t.texte(MARGE, y, u, 'gros' if gros else 'moyen', BLANC, libre)
             y += 48 if gros else 32
         y += 6 if serre else 20
         x = t.texte(MARGE, y, a['machine'][0], 'texte', PALE)
         if serre:
-            t.texte(x + 12, y - 1, a['machine'][1], 'moyen', TEXTE, self.l - x - 2 * MARGE)
+            t.texte(x + 12, y - 1, a['machine'][1], 'moyen', TEXTE, libre - x + MARGE)
             y += 36
         else:
-            t.texte(MARGE, y + 28, a['machine'][1], 'moyen', TEXTE, self.l - 2 * MARGE)
+            t.texte(MARGE, y + 28, a['machine'][1], 'moyen', TEXTE, libre)
             y += 76
-        im = self.m.get('image')
-        libre = self.l - 2 * MARGE if lignes or not im else max(430, self.l - im[0] - MARGE)      # ne passe pas sur le logo
         for niveau, texte in a['etat']:
             t.pastille(MARGE, y + 8, 12, 12, {'ok': VERT, 'attention': ORANGE}.get(niveau, ROUGE))
             for m in textwrap.wrap(texte, max(20, (libre - 26) // 11))[:3]:
@@ -273,19 +284,28 @@ class Dessin:
                 y += 28
             y += 4
         y += 8
-        for l in lignes:
-            if y > bas - 24:
+        col = min(max((t.p.largeur('texte', l) for l, _ in lignes), default=0) + 24, libre * 3 // 5)
+        n = (libre - col) // t.p.largeur('mono', 'n')
+        for libelle, valeur in lignes:
+            # valeur à chasse fixe (code, empreinte, mot de passe) ; une empreinte est coupée entre deux octets
+            pas = n // 3 * 3 if re.fullmatch(r'[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2})+', valeur) else n
+            morceaux = [valeur[i:i + pas] for i in range(0, len(valeur), pas)] if ' ' not in valeur else textwrap.wrap(valeur, n)
+            if y + 23 * len(morceaux) > bas - 8:
                 break
-            t.texte(MARGE, y, l.lstrip('!'), 'mono', ORANGE if l.startswith('!') else TEXTE)
-            y += 23
+            t.texte(MARGE, y, libelle, 'texte', PALE, col - 12)
+            for m in morceaux:
+                t.texte(MARGE + col, y + 3, m, 'mono', TEXTE)
+                y += 23
+            y += 7
         larg = t.p.largeur('moyen', a['bouton']) + 64
         t.pastille(MARGE, bas, larg, 56, self.c)
         t.texte(MARGE + 32, bas + 13, a['bouton'], 'moyen', lisible(self.c))
         t.texte(MARGE + larg + 28, bas + 14, a['autre'], 'texte', TEXTE)
         self._barre()
 
-    def page(self, titre: str, lignes: list[str], pied: str = '', choix: int | None = None, saisie: str | None = None):
-        """choix : rang de l'entrée choisie ; les entrées de menu (« [1] … ») sont alors en grand, sauf si elles ne tiennent pas."""
+    def page(self, titre: str, lignes: list[str], pied: str = '', choix: int | None = None, saisie: str | None = None,
+             part: float | None = None):
+        """part : avancement du démarrage (menu de configuration). choix : rang de l'entrée choisie ; les entrées de menu (« [1] … ») sont alors en grand, sauf si elles ne tiennent pas."""
         t, large = self.t, self.l - 2 * MARGE
         self._fond(.16)
         t.texte(MARGE - 2, self._y(40), titre, 'gros' if t.p.largeur('gros', titre) < large else 'moyen', BLANC, self.l - MARGE)
@@ -319,7 +339,7 @@ class Dessin:
             t.rect(f + 2, self.h - 98, 10, 25, self.c)
         if pied:
             t.texte(MARGE, self.h - 54, pied, 'texte', PALE, self.l - MARGE)
-        self._barre()
+        self._barre(part)
 
 
 class Tampon:
@@ -340,6 +360,8 @@ class Tampon:
                 raise OSError(f'tampon d\'image {self.l}x{self.h}, {self.bpp} bits : non pris en charge')
             self.debut = oy * self.pas + ox * 4
             self.m = mmap.mmap(self.fd, self.debut + self.pas * self.h)
+            struct.pack_into('=I', v, 84, FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE)
+            self.reprise = v
         except (OSError, ValueError, struct.error) as x:
             os.close(self.fd)
             raise OSError(str(x)) from None
@@ -352,6 +374,15 @@ class Tampon:
             for y in range(self.h):
                 o = self.debut + y * self.pas
                 self.m[o:o + n] = bytes(b[y * n:(y + 1) * n])
+        self.reprendre()
+
+    def reprendre(self):
+        """plymouth rend la carte sans remettre ce tampon à l'écran (pilote DRM) : réglage identique forcé une fois, après la première
+        image. Refusé ou sans effet avec un tampon EFI, qui est toujours affiché."""
+        if self.reprise:
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(self.fd, FBIOPUT_VSCREENINFO, self.reprise)
+            self.reprise = None
 
     def fermer(self):
         self.m.close()
@@ -448,12 +479,15 @@ class EcranGraphique:
             self.fb.fermer()
         self.fb, self.d, self.dernier = neuf, Dessin(neuf.l, neuf.h, self.marque, self.polices), None
 
-    def page(self, titre, lignes, pied='', choix=None):
+    def page(self, titre, lignes, pied='', choix=None, part=None):
         self.courante = (titre, list(lignes), pied, choix)
-        self._peindre('page', *self.courante)
+        self._peindre('page', *self.courante, None, part)
 
     def accueil(self, a: dict):
         self._peindre('accueil', a)
+
+    def attente(self, version: str = '', lignes: int = 0):
+        self._peindre('attente', version, lignes)
 
     def progression(self, p: dict):
         self._peindre('progression', p)
@@ -526,9 +560,73 @@ def marque(conf: dict, dossier: str | None = None) -> dict:
             'image': lire_logo(os.path.join(dossier or THEME, 'accueil.png'))}
 
 
+def charger(conf: dict) -> tuple[dict, Polices]:
+    """Marque et polices, lues une fois ; la console les charge pendant que plymouth tient encore l'écran."""
+    if not _CHARGE:
+        _CHARGE.append((marque(conf), Polices(os.path.join(ICI, 'polices.bin'))))
+    return _CHARGE[0]
+
+
+_CHARGE: list = []
+
+
+def preparer(conf: dict, version: str, lignes: int):
+    """Haut de l'accueil écrit dans le tampon du noyau pendant que plymouth tient la carte. Tampon gardé ouvert et prêt pour reprendre()."""
+    m, polices = charger(conf)
+    fb = Tampon()
+    try:
+        d = Dessin(fb.l, fb.h, m, polices)
+        d.attente(version, lignes)
+        reprise, fb.reprise = fb.reprise, None                     # plymouth garde l'écran : rien à forcer encore
+        fb.montrer(d.t.b)
+        fb.reprise = reprise
+    except BaseException:
+        fb.fermer()
+        raise
+    _PRETE[:] = [(fb, d.t.b, _plymouth_pid())]
+    _mode_image()
+
+
+def reprendre():
+    """Dès que plymouth a lâché la carte : elle est éteinte, et l'écran d'une VM montre alors des rayures. Elle est rallumée d'abord, sur
+    l'image déjà prête. plymouth met encore un instant à finir et remet alors la console de texte, noire : image réécrite ensuite."""
+    if not _PRETE:
+        return
+    fb, image, pid = _PRETE.pop()
+    try:
+        fb.reprendre()
+        fin = time.monotonic() + 2
+        while pid and os.path.exists(f'/proc/{pid}') and time.monotonic() < fin:
+            time.sleep(0.01)
+        _mode_image()
+        fb.montrer(image)
+    finally:
+        fb.fermer()
+
+
+def _plymouth_pid() -> int | None:
+    """Lu pendant qu'il tourne : il efface ce fichier avant d'avoir fini."""
+    try:
+        with open('/run/plymouth/pid') as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+_PRETE: list = []
+
+
+def _mode_image():
+    fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, KDSETMODE, KD_GRAPHICS)                    # le noyau ne redessine pas sa console de texte par-dessus
+    finally:
+        os.close(fd)
+
+
 def ouvrir(conf: dict) -> EcranGraphique | None:
     """L'écran graphique, ou None : l'appelant garde alors l'écran texte."""
     try:
-        return EcranGraphique(marque(conf), Polices(os.path.join(ICI, 'polices.bin')))
+        return EcranGraphique(*charger(conf))
     except (OSError, ValueError, KeyError, zlib.error, struct.error, termios.error):
         return None

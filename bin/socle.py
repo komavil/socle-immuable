@@ -69,6 +69,7 @@ Commandes (root) :
                                du compte administrateur de l'appli, puis réseau (IP fixe / DHCP par carte, VLAN,
                                passerelle, DNS), nom, NTP et fuseau, test réseau, adresse web, accès système,
                                redémarrer / éteindre, reset-admin ; sans crochet SOCLE_CONSOLE : agetty habituel
+  clavier fr|us                disposition du clavier de la console, gardée pour les démarrages suivants
   console-retour [--motif M] [--minuterie]   retour arrière de l'essai réseau (minuterie socle-console-retour-N)
   console-reprise              tôt au démarrage (avant l'appli) : essai interrompu = version d'avant réenregistrée
   console-suite                après le menu de démarrage : ce retour appliqué et alerté ; essai appliqué par
@@ -3010,7 +3011,8 @@ def _plymouth(ordre: str):
 def _menu_image(ecran, versions: list[dict], refusees: list[int], delai: float, con, fini) -> tuple[int | None, str]:
     """Même menu que _boucle_menu, sur l'écran de la machine : flèches et Entrée, D : différences. Une touche arrête le compte à rebours ;
     `con` : ports série, servis en même temps ; `fini` : un choix y a été fait."""
-    debut = time.monotonic()
+    import socle_etapes
+    debut, part = time.monotonic(), socle_etapes.PART['03']          # la barre du démarrage garde sa place pendant le menu
     fin, plafond, i, interactif = debut + delai, debut + CHOIX_MAX_S, 0, False
     while not fini.is_set() and (reste := max(fin, con.prolonge) - time.monotonic()) > 0:
         lignes = [f'[{k + 1}] {c["date"]}   version {c["n"]}   {str(c.get("motif") or "")[:44]}' for k, c in enumerate(versions[i // 9 * 9:][:9])]
@@ -3018,7 +3020,7 @@ def _menu_image(ecran, versions: list[dict], refusees: list[int], delai: float, 
             lignes.append(f'!{len(refusees)} version(s) refusée(s), signature invalide / rejected, invalid signature')
         attend = interactif or con.prolonge > time.monotonic()
         ecran.page('Configuration', lignes, 'Entrée : démarrer / start    D : différences' if attend else
-                   f'Démarrage avec la dernière dans {int(reste) + 1} s    (une touche : attendre / any key: wait)', i % 9)
+                   f'Démarrage avec la dernière dans {int(reste) + 1} s    (une touche : attendre / any key: wait)', i % 9, part)
         k = ecran.touche(0.25)
         if k is None:
             continue
@@ -3035,7 +3037,7 @@ def _menu_image(ecran, versions: list[dict], refusees: list[int], delai: float, 
                 return None, 'console'
             dl = _retour_apercu(config_lire(c['n'])).splitlines()[:16]
             ecran.page(f'Version {c["n"]}, {c["date"]}', [x[:200] for x in dl],
-                       'O / Y : démarrer avec elle / start with it    Échap : retour / back' if k == 'ENTREE' else 'Échap : retour / back')
+                       'O / Y : démarrer avec elle / start with it    Échap : retour / back' if k == 'ENTREE' else 'Échap : retour / back', part=part)
             while not fini.is_set() and time.monotonic() < fin:
                 q = ecran.touche(0.25)
                 if q and k == 'ENTREE' and q in 'oOyY':
@@ -3689,6 +3691,37 @@ def identite_lire(delai: float = 60) -> dict:
             'erreur': str(erreur) if erreur else None}
 
 
+def _clavier():
+    try:
+        import socle_clavier
+    except ImportError:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import socle_clavier
+    return socle_clavier
+
+
+def console_clavier(nom: str | None = None, garder: bool = True) -> str:
+    """Disposition du clavier de la console : celle gardée sur la partition de configuration, ou `nom`, posée tout de suite et gardée."""
+    c = _clavier()
+    if nom is None:
+        return c.lire(CONF)
+    if nom not in c.CLAVIERS:
+        raise SocleErreur('clavier : fr ou us')
+    if not c.poser(nom):
+        journal(f'console : clavier {nom} non posé (pas de console locale ?)', 'info')
+    if garder and os.path.ismount(CONF):
+        try:
+            with _verrou_config():
+                _remonter('rw')
+                try:
+                    c.ecrire(CONF, nom)
+                finally:
+                    _relire_seule()
+        except (SocleErreur, OSError) as e:
+            journal(f'console : clavier {nom} posé mais non gardé : {e}', 'warning')
+    return nom
+
+
 def console_langue() -> str:
     """Langue de l'appliance : SOCLE_LANGUE de app.conf, sinon celle de la configuration (crochet lire, 5 s au plus),
     sinon LANG de /etc/default/locale ; français par défaut."""
@@ -4106,17 +4139,33 @@ def adresses_web() -> list[str]:
     return out
 
 
-def banniere_appli() -> list[str]:
-    """Bannière de connexion de l'appli (/etc/issue.d/<appli>.issue, celle qu'agetty afficherait) : ports, empreinte du
-    certificat, code d'enrôlement et mot de passe généré tant qu'ils servent. Sans ses lignes vides ni celles à séquence
-    d'agetty (« \\4 »), sans caractère de commande."""
+ACCUEIL = '/etc/issue.d/accueil.json'      # écrit par l'appli (ksocle), d'un seul coup ; le texte <appli>.issue ne sert plus qu'à agetty
+ACCUEIL_LIGNES, ACCUEIL_LIBELLE, ACCUEIL_VALEUR = 10, 40, 300
+
+
+def accueil_appli(langue: str) -> list[tuple[str, str]]:
+    """Lignes de l'écran d'accueil dans la langue choisie : {"fr": [[libellé, valeur], …], "en": …}. Il peut porter un mot de passe et un code :
+    rien de son contenu ne va dans le journal. Absent, illisible, mal formé ou pas écrit par root : aucune ligne, sans erreur."""
     try:
-        with open(f'/etc/issue.d/{app_conf().get("SOCLE_APP", "")}.issue', encoding='utf-8', errors='replace') as f:
-            lignes = f.read(8192).splitlines()
-    except OSError:
+        fd = os.open(ACCUEIL, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_size > 65536:
+                return []
+            d = json.loads(f.read(65536))
+    except (OSError, ValueError, RecursionError):
         return []
-    out = [''.join(c for c in l if c.isprintable()).strip() for l in lignes]
-    return [l for l in out if l and '\\' not in l][:16]
+    lignes = d.get('en' if langue == 'en' else 'fr') if isinstance(d, dict) else None
+
+    def net(t: str, n: int) -> str:
+        return ' '.join(''.join(c if c.isprintable() else ' ' for c in t[:n * 4]).split())[:n]
+    out = []
+    for x in lignes if isinstance(lignes, list) else []:
+        if isinstance(x, list) and len(x) == 2 and all(isinstance(t, str) for t in x):
+            lib, val = net(x[0], ACCUEIL_LIBELLE), net(x[1], ACCUEIL_VALEUR)
+            if lib and val:
+                out.append((lib, val))
+    return out[:ACCUEIL_LIGNES]
 
 
 def passerelle_active() -> str:
@@ -4176,7 +4225,7 @@ def _secret_double() -> str:
 
 def console_reset_admin(qui: str) -> dict:
     """Réinitialisation de l'accès administrateur : procédure de secours existante de l'appli (<appli>-ctl
-    reset-admin, par le crochet). Sa sortie (nouveau code d'enrôlement) est affichée à la console comme aujourd'hui,
+    reset-admin, par le crochet). Sa sortie (nouveau code de premier accès) est affichée à la console comme aujourd'hui,
     jamais journalisée."""
     rc, out, err = _crochet_console('reset-admin', delai=120)
     console_audit(qui, 'accès administrateur réinitialisé' if rc == 0 else 'réinitialisation refusée', {'code': rc})
@@ -4806,6 +4855,7 @@ def secours_console() -> None:
                     f'  Compte / account : {m["compte"]}\n'
                     f'  Mot de passe temporaire / temporary password : {m["mot_de_passe"]}   (jusqu\'au redémarrage / until restart)\n'
                     '  Mot de passe root oublié / forgotten root password : socle root-mot-de-passe\n'
+                    '  Clavier / keyboard : socle clavier fr   |   socle clavier us\n'
                     '  Réinstaller le système, données gardées / reinstall, data kept : socle reinstaller /dev/<disque>\n\n', 0o600)
 
 
@@ -5061,6 +5111,8 @@ def main(argv: list[str]) -> int:
         elif cmd == 'console-retour':
             mi = '--minuterie' in a
             r = essai_retour(_opt(a, '--motif', 'demandé'), minuterie=mi)
+        elif cmd == 'clavier':
+            print(console_clavier(a[0] if a else None))
         elif cmd == 'console-reprise':
             r = console_reprise()
         elif cmd == 'console-suite':

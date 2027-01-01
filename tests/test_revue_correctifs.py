@@ -105,7 +105,7 @@ def test_enregistrement_et_expurgation_sous_le_meme_verrou(socle):
         finally:
             os.close(fd)
     src = (ICI / 'bin' / 'socle.py').read_text()
-    assert src.count('with _verrou_config():') == 6   # et la liaison du disque de données (démarrage, commande), l'état scellé (écrit, retiré)
+    assert src.count('with _verrou_config():') == 7   # et le clavier de la console, la liaison du disque de données (démarrage, commande), l'état scellé (écrit, retiré)
 
 
 # ------------------------------------------------------------------------------------------- Y2-3

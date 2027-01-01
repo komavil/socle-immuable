@@ -70,8 +70,80 @@ socle_log()
 	echo "$*" >> "$SOCLE/journal-initramfs"
 }
 
+socle_ecran()
+{
+	# Écran de démarrage (plymouth, thème du socle) dans l'initramfs. Jamais depuis la machine en service (SOCLE_SUITE) ; un échec
+	# n'arrête rien : sans plymouth, le démarrage continue sans image.
+	#   debut            : fond, logo et nom déjà lus (socle_apercu), barre
+	#   avance <0-100>   : barre
+	#   marque <dossier> : logo, nom et couleur de l'appli, lus dans son image vérifiée
+	#   fin              : écran rendu au texte (panne, question à poser)
+	[ -z "$SOCLE_SUITE" ] && [ -x /usr/sbin/plymouthd ] || return 0
+	if [ "$1" = debut ]; then
+		socle_ligne=" $(cat /proc/cmdline) "
+		case "$socle_ligne" in *" splash "*) ;; *) return 0 ;; esac
+		mkdir -m 0755 -p /run/plymouth
+		/usr/sbin/plymouthd --mode=boot --attach-to-session --pid-file=/run/plymouth/pid && /usr/bin/plymouth show-splash
+	fi
+	[ -e /run/plymouth/pid ] || return 0
+	case "$1" in
+	avance) /usr/bin/plymouth update --status="#--01$(printf %03d "$2")" ;;
+	marque)
+		# déjà là (socle_apercu) : rien à refaire
+		[ ! -f /usr/share/plymouth/themes/socle/demarrage.png ] || return 0
+		socle_marque "$2"
+		/usr/bin/plymouth update --status="#marque" ;;
+	fin) /usr/bin/plymouth quit; rm -f /run/plymouth/pid ;;
+	esac 2>/dev/null
+	return 0
+}
+
+socle_apercu()
+{
+	# Logo, nom et couleur de l'appli avant les vérifications complètes (plusieurs secondes) : l'écran les a dès sa première image.
+	# Rien n'est cru pour autant : socle ouvert sous dm-verity avec l'empreinte de la ligne de commande, clé du produit lue dedans,
+	# manifeste de l'appli vérifié par couche_verifier, image ouverte sous dm-verity ; seuls trois PNG sont copiés, puis tout est refermé.
+	# Un échec ne dit rien et n'arrête rien : les vérifications complètes qui suivent le diront, et la marque viendra après elles.
+	[ -z "$SOCLE_SUITE" ] && [ -x /usr/sbin/plymouthd ] || return 0
+	case " $(cat /proc/cmdline) " in *" splash "*) ;; *) return 0 ;; esac
+	SOCLE_PARTAGE=--shared               # un aperçu mal refermé ne doit pas empêcher l'ouverture qui compte
+	(
+		_vrai="$SOCLE"
+		SOCLE="$SOCLE/apercu" SOCLE_DM=-apercu COUCHE_APERCU=1 COUCHE_FICHIERS="" couche_data="" couche_hash=""
+		mkdir -p "$SOCLE/lower" "$SOCLE/esp"
+		veritysetup open "$data" socle-root-apercu "$hash" "$rh" --shared && mount -t squashfs -o ro /dev/mapper/socle-root-apercu "$SOCLE/lower"
+		SOCLE_BAS="$SOCLE/lower"
+		. "${SOCLE_SCRIPTS:-/scripts}/socle-couches"
+		if [ "$media" = cd ]; then
+			COUCHE_ESP="$_vrai/media" COUCHE_FICHIERS="$_vrai/media/socle"
+		else
+			COUCHE_ESP="$SOCLE/esp"
+			mount -t vfat -o rw,noexec,nosuid,nodev "$esp" "$COUCHE_ESP"
+		fi
+		_pr="$(couche_produit)"
+		if [ -n "$_pr" ] && couche_verifier appli "$_pr" "$(couche_actif appli)"; then
+			socle_marque "$SOCLE/appli/usr/share/plymouth/themes/socle"
+			couche_fermer appli
+		fi
+		[ "$media" = cd ] || umount "$SOCLE/esp"
+		[ "$media" != cd ] || for _l in $couche_data $couche_hash; do losetup -d "$_l"; done
+		umount "$SOCLE/lower"
+		veritysetup close socle-root-apercu
+	) >/dev/null 2>&1
+	return 0
+}
+
+socle_marque()
+{
+	# $1 = dossier du thème dans l'image de l'appli
+	for _im in demarrage nom couleur; do
+		[ ! -f "$1/$_im.png" ] || cp "$1/$_im.png" /usr/share/plymouth/themes/socle/
+	done
+}
+
 socle_dire()
 {
+	socle_ecran fin
 	# ce que la personne devant la machine doit lire : panne, retour à l'autre emplacement, démarrage sans l'appli
 	echo "socle : $*" > /dev/console 2>/dev/null || echo "socle : $*"
 	socle_log "$*"
@@ -537,7 +609,7 @@ mountroot()
 	esac
 	[ "${#rh}" -eq 64 ] || panic "socle : socle.roothash doit faire 64 caractères hexadécimaux"
 
-	for m in dm_mod dm_verity squashfs overlay ext4 vfat isofs loop sr_mod nls_cp437 nls_iso8859_1 nls_ascii nls_utf8 efivarfs; do
+	for m in sha256-ssse3 sha256-ce dm_mod dm_verity squashfs overlay ext4 vfat isofs loop sr_mod nls_cp437 nls_iso8859_1 nls_ascii nls_utf8 efivarfs; do
 		modprobe -q "$m" 2>/dev/null || true
 	done
 
@@ -595,7 +667,12 @@ mountroot()
 		done
 	fi
 
-	# 1. vérification complète de l'image (chaque bloc), avant tout montage
+	SOCLE_PARTAGE="${SOCLE_SUITE:+--shared}"
+	socle_apercu
+	socle_ecran debut
+	socle_ecran avance 2
+
+	# 1. vérification complète de l'image (chaque bloc), avant que rien n'en soit exécuté
 	t0="$(date +%s)"
 	if ! veritysetup verify "$data" "$hash" "$rh" > "$SOCLE/verify.log" 2>&1; then
 		cat "$SOCLE/verify.log" > /dev/console 2>/dev/null
@@ -605,13 +682,16 @@ mountroot()
 	socle_log "image système vérifiée en $((t1 - t0)) s (empreinte racine $rh)"
 
 	# 2. dm-verity : toute lecture est vérifiée ; bloc altéré après coup → redémarrage
-	veritysetup open "$data" "socle-root$SOCLE_DM" "$hash" "$rh" --restart-on-corruption ${SOCLE_SUITE:+--shared} || socle_echec "ouverture dm-verity impossible"
+	veritysetup open "$data" "socle-root$SOCLE_DM" "$hash" "$rh" --restart-on-corruption $SOCLE_PARTAGE || socle_echec "ouverture dm-verity impossible"
 	mkdir -p "$SOCLE/lower" "$SOCLE/rw"
 	mount -t squashfs -o ro "/dev/mapper/socle-root$SOCLE_DM" "$SOCLE/lower" || socle_echec "image système illisible"
 	[ -x "$SOCLE/lower/sbin/init" ] || [ -L "$SOCLE/lower/sbin/init" ] || socle_echec "image système sans /sbin/init"
 
+	socle_ecran avance 6
 	# 0. image de l'appli (manifeste signé, compatibilité, image relue, dm-verity) ; à défaut socle seul
 	socle_couches
+	[ -z "$couches_bas" ] || socle_ecran marque "$couches_bas/usr/share/plymouth/themes/socle"
+	socle_ecran avance 8
 
 	# 3. racine : overlay au-dessus de l'image (appli au-dessus du socle), couche d'écriture en RAM
 	mount -t tmpfs -o "size=$ram,mode=0755" tmpfs "$SOCLE/rw" || panic "socle : tmpfs impossible"

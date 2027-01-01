@@ -71,7 +71,7 @@ for i in 0 1 2; do
   while read -r f; do sed -i "s/${PREC//./\\.}/$V/g" "$f"; done < "$T/fichiers"
   PREC="$V"
   rm -f "$D"/*
-  mksquashfs "$T/couche" "$D/c.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 1M -no-progress -quiet
+  mksquashfs "$T/couche" "$D/c.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 128K -no-progress -quiet
   SEL="$(sha256sum "$D/c.sqfs" | cut -c1-64)"
   install -d "$R/run/jeu"; mount --bind "$D" "$R/run/jeu"
   RH="$(chroot "$R" veritysetup format --data-block-size=4096 --hash-block-size=4096 --salt="$SEL" --uuid="$(u "${SEL:0:32}")" \

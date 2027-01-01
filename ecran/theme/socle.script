@@ -16,30 +16,40 @@ fun charger(nom) {
   return im;
 }
 
-logo.image = charger("demarrage.png");
-if (logo.image) {
-  logo.sprite = Sprite(logo.image);
-  logo.sprite.SetPosition(l - logo.image.GetWidth(), (h - logo.image.GetHeight()) / 2, 1);
-}
-nom.image = charger("nom.png");
-if (nom.image) {
-  nom.sprite = Sprite(nom.image);
-  nom.sprite.SetPosition(62 * k, h - 218 * k, 3);
-}
 rail.sprite = Sprite(charger("rail.png").Scale(l, 16 * k));
 rail.sprite.SetPosition(0, h - 16 * k, 4);
-barre.couleur = Image("couleur.png");
-if (!barre.couleur) barre.couleur = Image("couleur-defaut.png");
 barre.sprite = Sprite();
 barre.sprite.SetPosition(0, h - 16 * k, 5);
 etape.sprite = Sprite();
 etape.sprite.SetPosition(66 * k, h - 108 * k, 3);
+
+# logo, nom et couleur : absents au début de l'initramfs, redemandés (« #marque ») quand l'image de l'appli est vérifiée
+# (déclarées ici : une variable créée dans une fonction disparaît avec elle, et son image avec)
+logo.sprite = 0; nom.sprite = 0;
+fun marque() {
+  logo.image = charger("demarrage.png");
+  if (logo.image) {
+    logo.sprite = Sprite(logo.image);
+    logo.sprite.SetPosition(l - logo.image.GetWidth(), (h - logo.image.GetHeight()) / 2, 1);
+  }
+  nom.image = charger("nom.png");
+  if (nom.image) {
+    nom.sprite = Sprite(nom.image);
+    nom.sprite.SetPosition(62 * k, h - 218 * k, 3);
+  }
+  barre.couleur = Image("couleur.png");
+  if (!barre.couleur) barre.couleur = Image("couleur-defaut.png");
+}
+marque();
 
 for (i = 0; i < 10; i++) chiffres["" + i] = i;
 
 fun recu(texte) {
   s = String(texte);
   if (s.CharAt(0) != "#") return;
+  # tout est repeint à chaque état (sinon : les seules parties changées) : une carte dont le pilote vient d'arriver a un écran vide
+  Window.SetBackgroundTopColor(fond.r, fond.v, fond.b);
+  if (s == "#marque") { marque(); return; }
   im = charger("etape-" + s.SubString(1, 5) + ".png");
   if (im) etape.sprite.SetImage(im);
   n = chiffres[s.CharAt(5)] * 100 + chiffres[s.CharAt(6)] * 10 + chiffres[s.CharAt(7)];

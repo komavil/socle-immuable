@@ -764,7 +764,7 @@ def test_syntaxe_sh(script):
 
 # ---------------------------------------------------------------------------------------------- installateur
 def test_installateur_deux_images(machine):
-    src = (ICI / 'bin/socle-installateur').read_text().replace('/usr/lib/socle-immuable/socle.py', str(ICI / 'bin/socle.py'))
+    src = (ICI / 'bin/socle-installateur').read_text().replace('/usr/lib/socle-immuable', str(ICI / 'bin'))
     f = machine.tmp / 'installateur.py'
     f.write_text(src)
     I = charger('installateur_test', f)
@@ -781,18 +781,23 @@ def test_installateur_deux_images(machine):
 def pose(machine, monkeypatch):
     """Installateur sur des disques simulés (nom, Gio, contenu, ce que l'appli y a écrit, images) ; rend la fonction qui le
     lance : (code, commandes qui écrivent un disque)."""
-    src = (ICI / 'bin/socle-installateur').read_text().replace('/usr/lib/socle-immuable/socle.py', str(ICI / 'bin/socle.py'))
+    src = (ICI / 'bin/socle-installateur').read_text().replace('/usr/lib/socle-immuable', str(ICI / 'bin'))
     f = machine.tmp / 'installateur.py'
     f.write_text(src)
     I = charger('installateur_pose', f)
     I.socle = machine.S
     vrai, vraie_lecture = subprocess.run, I.socle.lire
+    poses, gardes = [], []
 
-    def lancer(disques, choix=None, saisies=(), auto=False, tenus=(), groupes=None):
+    def lancer(disques, choix=None, saisies=(), auto=False, tenus=(), groupes=None, clavier='us', relus=None):
         ecrits = []
         ds = [{'nom': d[0], 'taille': d[1] << 30, 'modele': 'Modele', 'serie': 'S-' + d[0], 'tran': 'sas'} for d in disques]
         par_nom = {d[0]: d for d in disques}
-        monkeypatch.setattr(I, 'disques', lambda: ds)
+        lectures = iter(relus or ())                                                   # ce que rendent les lectures suivantes des disques
+        monkeypatch.setattr(I, 'disques', lambda: next(lectures, ds))
+        monkeypatch.setattr(I.socle_clavier, 'poser', lambda n: poses.append(n))
+        monkeypatch.setattr(I, 'garder_clavier', lambda part, n: gardes.append((part, n)))
+        poses.clear(), gardes.clear()
         monkeypatch.setattr(I, 'contenu', lambda d, t: par_nom[d['nom']][2])
         monkeypatch.setattr(I, 'meme_appli', lambda d, a, l: (*par_nom[d['nom']], '', [])[3:5])
         monkeypatch.setattr(I, 'groupes', lambda d: (groupes or {}).get(d['nom'], {}))
@@ -805,7 +810,7 @@ def pose(machine, monkeypatch):
         monkeypatch.setattr(I.os, 'system', lambda c: 0)
         monkeypatch.setattr(I.socle, 'app_conf', lambda: {'SOCLE_APP': 'kstore', 'SOCLE_LABEL': 'KSTORE'})
         monkeypatch.setattr(I.socle, 'lire', lambda p, *a: 'socle.auto=1' if p == '/proc/cmdline' and auto else vraie_lecture(p, *a))
-        rep = iter(saisies)
+        rep = iter([*saisies[:1], clavier, *saisies[1:]] if saisies else ())          # langue, clavier, puis le reste
 
         def saisie(q=''):
             try:
@@ -829,7 +834,7 @@ def pose(machine, monkeypatch):
         finally:
             monkeypatch.setattr(I.subprocess, 'run', vrai)
             monkeypatch.setattr(I.socle, 'lire', vraie_lecture)
-    lancer.I = I
+    lancer.I, lancer.claviers, lancer.gardes = I, poses, gardes
     monkeypatch.setattr(I.getpass, 'getpass', lambda q='': '')          # mot de passe root : au premier démarrage
     return lancer
 
@@ -865,6 +870,60 @@ def test_installateur_auto_disque_designe(pose):
     # « effacer » ne vaut que pour un disque désigné : jamais pour un choix d'office
     assert pose(pleins, choix={'effacer': True}) == (1, [])
     assert pose([('sda', 32, ''), ('sdb', 90, PLEIN)], choix={'effacer': True}) == (0, [('ecrire-images', '/dev/sda', 'reste')])
+
+
+def test_installateur_faute_de_frappe_ramene_au_choix_du_disque(pose, capsys):
+    deux = [('sda', 32, ''), ('sdb', 64, '')]
+    ecrit = [('ecrire-images', '/dev/sda', '0'), ('donnees', '/dev/sdb', None)]
+    # mauvais nom : rien n'est écrit, la liste revient et l'installation va au bout
+    assert pose(deux, saisies=['', '', '', 'sdb', '', '', '', 'sda']) == (0, ecrit)
+    vu = capsys.readouterr().out
+    assert 'Annulé : rien' in vu and vu.count('Disques détectés') == 2 and vu.count('Lecture des disques') == 2
+    # juste avant la confirmation : taille, modèle et numéro de série de chaque disque effacé, en plus de la liste
+    assert vu.count('n° de série S-sda') == 4 and vu.count('n° de série S-sdb') == 4
+    # redémarrer, éteindre : proposés, sans rien écrire
+    assert pose(deux, saisies=['', '', '', 'non', 'r']) == (0, [])
+    assert pose(deux, saisies=['', '', '', 'non', 'e']) == (0, [])
+    assert pose([], saisies=['', 'r']) == (0, [])
+
+
+def test_installateur_disque_change_entre_l_affichage_et_l_ecriture(pose, capsys):
+    def d(nom, serie, go=32):
+        return {'nom': nom, 'taille': go << 30, 'modele': 'Modele', 'serie': serie, 'tran': 'sas'}
+    un, autre = [d('sda', 'S-sda')], [d('sda', 'AUTRE')]
+    ds = [('sda', 32, '')]
+    # lectures : liste, confirmation, avant l'écriture
+    assert pose(ds, saisies=['', '', '', 'sda'], relus=[un, autre]) == (1, [])
+    assert pose(ds, saisies=['', '', '', 'sda'], relus=[un, un, autre]) == (1, [])
+    assert pose(ds, saisies=['', '', '', 'sda'], relus=[un, un, []]) == (1, [])
+    assert capsys.readouterr().out.count('les disques ont changé') == 3
+    assert pose(ds, saisies=['', '', '', 'sda'], relus=[un, un, un])[0] == 0
+
+
+def test_installateur_clavier(pose):
+    ds = [('sda', 32, '')]
+    assert pose(ds, saisies=['', '', '', 'sda'], clavier='')[0] == 0                              # en français : fr par défaut
+    assert pose.claviers == ['fr'] and pose.gardes == [('/dev/sda10', 'fr')]
+    pose(ds, saisies=['en', '', '', 'sda'], clavier='')
+    assert pose.claviers == ['us'] and pose.gardes == [('/dev/sda10', 'us')]
+    pose(ds, auto=True)
+    assert pose.claviers == [] and pose.gardes == []
+
+
+def test_tables_de_clavier(tmp_path):
+    C = charger('clavier_test', ICI / 'bin/socle_clavier.py')
+    for nom, a, un in (('us', 'a', '1'), ('fr', 'q', '&')):
+        t = {(c, k): v for c, k, v in C.table(nom, str(ICI / 'ecran/claviers'))}
+        assert chr(t[0, 30] & 0xff) == a and chr(t[0, 2] & 0xff) == un and len(t) == 16 * 128
+        assert t[0, 28] == 0x201 and t[0, 103] == 0x603                                          # Entrée, flèche haute
+    assert C.lire(str(tmp_path)) == 'us'
+    C.ecrire(str(tmp_path), 'fr')
+    assert C.lire(str(tmp_path)) == 'fr'
+    (tmp_path / 'clavier').write_text('../x')
+    assert C.lire(str(tmp_path)) == 'us'
+    with pytest.raises(ValueError):
+        C.ecrire(str(tmp_path), 'de')
+    assert C.poser('fr', str(tmp_path / 'absent')) is False
 
 
 def test_installateur_designe_par_id_ou_numero_de_serie(pose, tmp_path, monkeypatch):

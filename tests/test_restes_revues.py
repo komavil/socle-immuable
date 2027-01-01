@@ -32,6 +32,7 @@ def socle(tmp_path, monkeypatch):
     run, conf, donnees, lib = (tmp_path / n for n in ('run', 'run/conf', 'donnees', 'lib'))
     for d in (conf, donnees / 'socle', lib):
         d.mkdir(parents=True)
+    (donnees / 'socle').chmod(0o755)                   # comme sur l'appliance ; avec un umask 002, le socle le refuserait à raison
     (lib / 'app.conf').write_text('SOCLE_APP=essai\nSOCLE_LABEL=ESSAI\n')
     e = f'{donnees}/socle'
     for k, v in {'LIB': str(lib), 'RUN': str(run), 'CONF': str(conf), 'DONNEES': str(donnees), 'ETAT_SOCLE': e,

@@ -37,7 +37,7 @@ elif a == 'ecrire':
     c['netplan'] = open(sys.argv[4]).read()
     json.dump(c, open(sys.argv[5], 'w'))
 elif a == 'reset-admin':
-    print('Compte administrateur réinitialisé ; nouveau code d enrôlement : ABCD-EF01-2345-6789')
+    print('Compte administrateur réinitialisé ; Code de premier accès : ABCD-EF01-2345-6789')
 else:
     sys.exit(2)
 '''
@@ -642,6 +642,31 @@ def test_ecran_reseau_essai_confirme(socle, monkeypatch):
     assert 'ESSAI de 120 s' in t and 'https://192.0.2.20/' in t and 'Réseau confirmé.' in t
 
 
+def test_ecran_reseau_valeurs_recues_du_dhcp(socle, monkeypatch):
+    dhcp = {**fixe(), 'mode': 'dhcp', 'adresse': ''}
+    socle.console_appliquer(ident(interfaces=[dhcp], passerelle='', dns=[], domaine='essai.test'), 'essai')
+    socle._essai_effacer()
+    monkeypatch.setattr(socle, 'cartes_reseau', lambda declarees=(): [{'carte': 'ens192', 'mac': '', 'etat': 'UP', 'adresses': ['192.0.2.77/24']}])
+    monkeypatch.setattr(socle, 'passerelle_active', lambda: '192.0.2.254')
+    monkeypatch.setattr(socle, 'dns_actifs', lambda: ['192.0.2.53'])
+    _, c = console(socle, ['ECHAP'])
+    c.ecran_reseau()
+    t = c.e.texte()
+    assert 'DHCP 192.0.2.77/24' in t and 'Passerelle : 192.0.2.254 (DHCP)' in t and 'DNS : 192.0.2.53 (DHCP)' in t
+    assert courante(socle)['identite']['passerelle'] == ''                       # montré, jamais enregistré à la place de la personne
+
+
+def test_clavier_change_depuis_le_menu_et_garde(socle, monkeypatch):
+    poses = []
+    monkeypatch.setattr(socle._clavier(), 'poser', lambda n: poses.append(n) or True)
+    _, c = console(socle, ['K', 'Q'])
+    with pytest.raises(charger_ui().Deconnexion):
+        c.menu()
+    assert poses == ['fr'] and socle.console_clavier() == 'fr' and 'Clavier : FR' in c.e.texte()
+    with pytest.raises(socle.SocleErreur):
+        socle.console_clavier('de')
+
+
 def test_ecran_reseau_erreur_affichee_rien_change(socle, monkeypatch):
     monkeypatch.setattr(socle, 'cartes_reseau', lambda declarees=(): [{'carte': 'ens192', 'mac': '', 'etat': 'UP', 'adresses': []}])
     _, c = console(socle, ['1', 'f', '192.0.2.0/24', 'A', 'x'], langue='en')
@@ -849,17 +874,45 @@ def test_tirets_longs_remplaces(socle):
     assert e._t('MENU — é – à…') == 'MENU - é - à...'
 
 
-def test_accueil_montre_la_banniere_de_lappli(socle, monkeypatch, tmp_path):
-    """Essai réel du 2026-12-29 (OVA sans mot de passe) : le code d'enrôlement n'était lisible nulle part sur tty1."""
-    f = tmp_path / 'essai.issue'
-    f.write_text('\nInterface : https://\\4/\nCode d\'enrolement / enrolment code : AAAA-BBBB\x1b[2J\n\n', encoding='utf-8')
-    vrai = open
-    monkeypatch.setattr('builtins.open', lambda n, *a, **k: vrai(f if str(n).startswith('/etc/issue.d/') else n, *a, **k))
-    assert socle.banniere_appli() == ["Code d'enrolement / enrolment code : AAAA-BBBB[2J"]
+def test_accueil_montre_les_lignes_de_lappli(socle, monkeypatch, tmp_path):
+    """Une seule langue, celle choisie ; L la change. Le code de premier accès n'est lisible qu'ici (essai réel du 2026-12-29)."""
+    f = tmp_path / 'accueil.json'
+    f.write_text(json.dumps({'fr': [['Code de premier accès', 'AAAA-BBBB\x1b[2J']], 'en': [['First access code', 'AAAA-BBBB']]}))
+    monkeypatch.setattr(socle, 'ACCUEIL', str(f))
+    monkeypatch.setattr(socle.os, 'fstat', lambda fd, v=os.fstat: os.stat_result([v(fd)[0] & ~0o022, *v(fd)[1:4], 0, *v(fd)[5:]]))
+    assert socle.accueil_appli('fr') == [('Code de premier accès', 'AAAA-BBBB [2J')]
     monkeypatch.setattr(socle, 'adresses_web', lambda: ['https://192.0.2.20/'])
     monkeypatch.setattr(socle._etapes(), 'demarrage', lambda s: {'code': '06', 'part': 1.0, 'echec': None, 'attend': []})
-    _, c = console(socle, ['ENTREE'])
-    assert c.accueil() is True and 'AAAA-BBBB' in c.e.texte() and 'https://192.0.2.20/' in c.e.texte()
+    _, c = console(socle, ['l', 'ENTREE'])
+    c.langue = 'fr'
+    assert c.accueil() is True
+    vu = c.e.texte()
+    assert 'Code de premier accès : AAAA-BBBB' in vu and 'First access code : AAAA-BBBB' in vu and 'https://192.0.2.20/' in vu
+
+
+@pytest.mark.parametrize('contenu', ['', '[]', '{', '{"fr": 3}', '{"fr": [["a"], [1, 2], "x", ["", "v"]]}', '[' * 60000])
+def test_accueil_illisible_sans_erreur(socle, monkeypatch, tmp_path, contenu):
+    f = tmp_path / 'accueil.json'
+    f.write_text(contenu)
+    monkeypatch.setattr(socle, 'ACCUEIL', str(f))
+    monkeypatch.setattr(socle.os, 'fstat', lambda fd, v=os.fstat: os.stat_result([v(fd)[0] & ~0o022, *v(fd)[1:4], 0, *v(fd)[5:]]))
+    assert socle.accueil_appli('fr') == []
+
+
+def test_accueil_borne_et_refuse_un_fichier_d_un_autre(socle, monkeypatch, tmp_path):
+    f = tmp_path / 'accueil.json'
+    monkeypatch.setattr(socle, 'ACCUEIL', str(f))
+    assert socle.accueil_appli('fr') == []                                  # absent
+    f.write_text(json.dumps({'fr': [['l' * 999, 'v' * 9999]] * 20}))
+    if os.getuid():
+        assert socle.accueil_appli('fr') == []                              # pas écrit par root
+    monkeypatch.setattr(socle.os, 'fstat', lambda fd, v=os.fstat: os.stat_result([0o100600, *v(fd)[1:4], 0, *v(fd)[5:]]))
+    f.write_text(json.dumps({'fr': [['l' * 999, 'v' * 900]] * 20}))
+    r = socle.accueil_appli('fr')
+    assert len(r) == 10 and len(r[0][0]) == 40 and len(r[0][1]) == 300
+    (tmp_path / 'lien.json').symlink_to(f)
+    monkeypatch.setattr(socle, 'ACCUEIL', str(tmp_path / 'lien.json'))
+    assert socle.accueil_appli('fr') == []
 
 
 def test_ecran_arret_met_en_service_la_mise_a_jour_en_attente(socle, monkeypatch):

@@ -231,7 +231,8 @@ if [ "$ETAPE" = finir ]; then
     "$OUT/garde-fou-$APP-$VER.json" > "$OUT/paquets-$APP-$VER.txt"
   install -m 0644 "$OUT/paquets-$APP-$VER.txt" "$W/haut/usr/lib/socle-immuable/couches/$APP.paquets"
   rm -f "$OUT/${APP}_${VER}_"*.appli.raw "$OUT/${APP}_${VER}_"*.appli-verity.raw "$OUT/${APP}_${VER}.manifeste"*
-  mksquashfs "$W/haut" "$OUT/couche.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 1M -no-progress -quiet \
+  python3 -I "$ICI/figer_pyc.py" "$W/haut"
+  mksquashfs "$W/haut" "$OUT/couche.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 128K -no-progress -quiet \
     -xattrs-exclude '^trusted\.overlay\.' -ef "$W/exclusions.txt"
   SEL="$(sha256sum "$OUT/couche.sqfs" | cut -c1-64)"
   VUUID="$(echo "$SEL" | sed -e 's/^\(........\)\(....\)\(....\)\(....\)\(............\).*/\1-\2-\3-\4-\5/')"

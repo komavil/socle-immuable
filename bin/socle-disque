@@ -168,7 +168,7 @@ if [ "$ACTION" = ecrire-images ] || [ "$ACTION" = reparer-images ]; then
   install -m 0644 "$UKI" "$M/EFI/Linux/socle_${SVER}.efi"
   # Raspberry Pi 4 : son programme de démarrage cherche ces fichiers à la racine de la même partition, puis lance le chargeur ci-dessus
   [ -z "$PI" ] || tar --no-same-owner --no-same-permissions -C "$M" -xf "$PI"
-  printf 'timeout 3\nconsole-mode keep\neditor no\nauto-entries no\nauto-firmware no\ndefault socle_*\n' > "$M/loader/loader.conf"
+  printf 'timeout 0\nconsole-mode keep\neditor no\nauto-entries no\nauto-firmware no\ndefault socle_*\n' > "$M/loader/loader.conf"
   for f in SHA256SUMS SHA256SUMS.gpg; do install -m 0644 "$DSOCLE/$f" "$M/socle/socle_${SVER}.$f"; done
   printf '%s\n' "$APP" > "$M/socle/produit"
   printf '%s\n' "$VER" > "$M/socle/couches/appli/actif"
@@ -224,7 +224,7 @@ ecrire_esp() {
     printf 'timeout 5\nconsole-mode keep\neditor no\nauto-entries no\nauto-firmware no\ndefault secours-*\n' > "$M/loader/loader.conf"
   else
     install -m 0644 "$UKI" "$M/EFI/Linux/${APP}_${VER}.efi"
-    printf 'timeout 3\nconsole-mode keep\neditor no\nauto-entries no\nauto-firmware no\ndefault %s_*\n' "$APP" > "$M/loader/loader.conf"
+    printf 'timeout 0\nconsole-mode keep\neditor no\nauto-entries no\nauto-firmware no\ndefault %s_*\n' "$APP" > "$M/loader/loader.conf"
   fi
   for f in SHA256SUMS SHA256SUMS.gpg; do
     [ -f "$ART/$f" ] && install -m 0644 "$ART/$f" "$M/socle/${APP}_${VER}.$f"

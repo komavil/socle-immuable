@@ -51,7 +51,7 @@ T = {
     'sans_adresse': ('Aucune adresse : régler le réseau', 'No address: set up the network'),
     'nom_machine': ('Machine', 'Machine'),
     'bouton': ('Entrée : administrer', 'Enter: administer'),
-    'autre': ('L : English', 'L: français'),
+    'autre': ('L : English    K : clavier {k}', 'L: français    K: {k} keyboard'),
     'en_service': ('En service', 'In service'),
     'demarre': ('Démarrage en cours : {v}', 'Starting: {v}'),
     'bloque': ('Étape en cours depuis plus de {s} s : {v}', 'This step has been running for more than {s} s: {v}'),
@@ -90,6 +90,7 @@ T = {
     'm_arret': ('Redémarrer ou éteindre', 'Restart or shut down'),
     'm_essai': ('Confirmer ou annuler le réseau à l\'essai', 'Confirm or cancel the network on trial'),
     'm_shell': ('Shell', 'Shell'),
+    'm_clavier': ('Clavier : {k}', 'Keyboard: {k}'),
     'm_langue': ('Langue : English', 'Language: français'),
     'm_quitter': ('Se déconnecter', 'Log out'),
     'pied_menu': ('Chiffre ou flèches + Entrée    Échap : retour', 'Digit or arrows + Enter    Esc: back'),
@@ -107,6 +108,7 @@ T = {
     'mode_q': ('{c} : [d] DHCP  [f] adresse fixe  [a] aucune  [s] supprimer : ',
                '{c}: [d] DHCP  [f] fixed address  [a] none  [s] remove: '),
     'adresse_q': ('Adresse IPv4/préfixe (ex. 192.0.2.20/24) : ', 'IPv4 address/prefix (e.g. 192.0.2.20/24): '),
+    'en_cours': ('Application en cours, quelques secondes…', 'Applying, a few seconds…'),
     'passerelle_q': ('Passerelle (vide = aucune) : ', 'Gateway (empty = none): '),
     'dns_q': ('Serveurs DNS, séparés par des virgules (3 au plus) : ', 'DNS servers, comma-separated (at most 3): '),
     'vlan_carte_q': ('Carte du VLAN (numéro) : ', 'VLAN card (number): '),
@@ -183,9 +185,9 @@ T = {
     'reinit_lance': ('Réinitialisation : la machine redémarre…', 'Reset: the machine is restarting…'),
     'reset': ('RÉINITIALISER L\'ACCÈS ADMINISTRATEUR', 'RESET ADMINISTRATOR ACCESS'),
     'reset_texte': ('Supprime le mot de passe et la double authentification du compte administrateur, ferme ses '
-                    'sessions et crée un nouveau code d\'enrôlement.',
+                    'sessions et crée un nouveau « Code de premier accès ».',
                     'Removes the administrator password and two-factor authentication, closes its sessions and '
-                    'creates a new enrolment code.'),
+                    'creates a new “First access code”.'),
     'nom_confirme_q': ('Tapez le nom de la machine ({h}) pour confirmer : ', 'Type the machine name ({h}) to confirm: '),
     'annule': ('Annulé.', 'Cancelled.'),
     'arret': ('REDÉMARRER OU ÉTEINDRE', 'RESTART OR SHUT DOWN'),
@@ -275,7 +277,7 @@ class Ecran:
     # mêmes contenus que l'écran graphique (socle_ecran.Dessin), en lignes de texte
     def accueil(self, a: dict):
         lignes = [f'{a["machine"][0]} : {a["machine"][1]}', a['invite']] + ['  ' + u for u in a['urls']] + ['']
-        lignes += [('' if n == 'ok' else '!') + t for n, t in a['etat']] + ([''] + a['lignes'] if a['lignes'] else [])
+        lignes += [('' if n == 'ok' else '!') + t for n, t in a['etat']] + ([''] + [f'{l} : {v}' for l, v in a['lignes']] if a['lignes'] else [])
         self.page(f'{a["app"]} {a["version"]}', lignes, f'{a["bouton"]}    {a["autre"]}')
 
     def progression(self, p: dict):
@@ -422,6 +424,7 @@ class Console:
         r = s.reglages()['console']
         self.inactivite = r['inactivite_min'] * 60
         self.dernier = time.monotonic()
+        self.clavier = s.console_clavier()
         self.panne, self.etape = None, (None, time.monotonic())
 
     # ------------------------------------------------------------------ outils
@@ -562,8 +565,8 @@ class Console:
                                 'invite': self.t('invite' if urls else 'sans_adresse'), 'urls': urls, 'machine': (self.t('nom_machine'), self.hote()),
                                 'etat': ([('erreur', self.panne['en' if self.langue == 'en' else 'fr'])] if self.panne else []) +
                                 [('attention', b.lstrip('!')) for b in self._bandeaux()] or [('ok', self.t('en_service'))],
-                                'lignes': self.s.banniere_appli(),   # seul endroit où lire le code d'enrôlement
-                                'bouton': self.t('bouton'), 'autre': self.t('autre')})
+                                'lignes': self.s.accueil_appli(self.langue),   # seul endroit où lire le code de premier accès
+                                'bouton': self.t('bouton'), 'autre': self.t('autre', k=self.clavier.upper())})
             k = self.touche(1 if p else 5)
             if k == 'ENTREE':
                 return True
@@ -571,6 +574,12 @@ class Console:
                 self.e.messages()
             if k in ('l', 'L'):
                 self.langue = 'en' if self.langue == 'fr' else 'fr'
+            if k in ('k', 'K') and not p:                          # avant la connexion : le mot de passe se tape avec la bonne disposition
+                self.changer_clavier()
+
+    def changer_clavier(self):
+        self.clavier = 'us' if self.clavier == 'fr' else 'fr'
+        self.s.console_clavier(self.clavier)
 
     def _avancement(self) -> dict | None:
         """Ce qui empêche encore l'accueil : mise en service en cours, étape du démarrage, service en panne. None : appli en service."""
@@ -639,7 +648,7 @@ class Console:
             cp = self._coupure()
             if cp and cp.get('coupee'):
                 ent.insert(0, ('C', self.t('m_coupure')))
-            ent += [('L', self.t('m_langue')), ('Q', self.t('m_quitter'))]
+            ent += [('K', self.t('m_clavier', k=self.clavier.upper())), ('L', self.t('m_langue')), ('Q', self.t('m_quitter'))]
             k = self.choisir(self.t('menu', qui=self.qui), ent)
             if k in (None, 'Q'):
                 raise Deconnexion()
@@ -649,6 +658,8 @@ class Console:
                       'C': self.question_coupure}.get(k)
             if k == 'L':
                 self.langue = 'en' if self.langue == 'fr' else 'fr'
+            elif k == 'K':
+                self.changer_clavier()
             elif action:
                 try:
                     action()
@@ -690,6 +701,7 @@ class Console:
         if not self.oui(self.saisir(self.t('confirmer_q'))):
             self.message(titre, [self.t('annule')])
             return False
+        self.e.page(titre, [self.t('en_cours')])
         try:
             r = s.console_appliquer(v, self.qui, cartes)
         except s.SocleErreur as x:
@@ -711,13 +723,24 @@ class Console:
         cartes = s.cartes_reseau({x.get('carte') for x in d['interfaces']})    # agrégat déclaré par l'appli : réglable aussi
         presentes = [c['carte'] for c in cartes]
         info = {c['carte']: c for c in cartes}
+        recues = {c['carte']: c['adresses'] for c in s.cartes_reseau(
+            {f'{x.get("carte")}.{x["vlan"]}' if x.get('vlan') else x.get('carte') for x in d['interfaces']})}
+        passerelle, dns = s.passerelle_active(), ', '.join(s.dns_actifs())
         while True:
             noms = list(presentes) + sorted({str(x.get('carte')) for x in d['interfaces']} - set(presentes))
+
+            dhcp = any(x.get('mode') == 'dhcp' for x in d['interfaces'])
 
             def conf(x):
                 if not x or x.get('mode') == 'aucune':
                     return self.t('aucune')
-                return x.get('adresse') if x.get('mode') == 'statique' else 'DHCP'
+                if x.get('mode') == 'statique':
+                    return x.get('adresse')
+                n = f'{x["carte"]}.{x["vlan"]}' if x.get('vlan') else x['carte']
+                return ' '.join(['DHCP'] + recues.get(n, []))
+
+            def recu(regle, vu):                                    # rien de réglé : ce que le DHCP a donné, dit comme tel
+                return regle or (f'{vu} (DHCP)' if dhcp and vu else '—')
             entrees, cibles, i = [], {}, 0
             for n in noms:
                 i += 1
@@ -732,8 +755,8 @@ class Console:
                     i += 1
                     entrees.append((str(i), self.t('vlan_ligne', nom=f'{n}.{y["vlan"]}', vlan=y['vlan'], conf=conf(y))))
                     cibles[str(i)] = (n, int(y['vlan']))
-            entrees += [('P', self.t('r_passerelle', v=d.get('passerelle') or '—')),
-                        ('D', self.t('r_dns', v=', '.join(d.get('dns') or []) or '—')),
+            entrees += [('P', self.t('r_passerelle', v=recu(d.get('passerelle'), passerelle))),
+                        ('D', self.t('r_dns', v=recu(', '.join(d.get('dns') or []), dns))),
                         ('V', self.t('r_vlan')), ('A', self.t('r_appliquer'))]
             k = self.choisir(self.t('reseau'), entrees, self.t('r_pied'))
             if k is None:
@@ -906,6 +929,7 @@ class Console:
         if res is None or not self.oui(self.saisir(self.t('acces_ouvrir_q', h=h))):
             self.message(self.t('acces'), [self.t('annule')])
             return
+        self.e.page(self.t('acces'), [self.t('en_cours')])
         a = s._acces().ouvrir(duree, quoi == 's', [x.strip() for x in res.split(',') if x.strip()], self.qui, s.CONSOLE)
         ips = [a['ssh_adresse']] if a.get('ssh_adresse') else [u.split('//')[-1].strip('/').split(':')[0] for u in s.adresses_web()]
         self.message(self.t('acces'), ['!' + self._acces_texte(a), self.t('acces_shell')] + ([self.t('acces_ssh', v=i) for i in ips] if a['ssh'] else []) +
@@ -1001,6 +1025,7 @@ class Console:
         if (self.saisir(self.t('nom_confirme_q', h=h)) or '').strip() != h:
             self.message(self.t('reset'), [self.t('annule')])
             return
+        self.e.page(self.t('reset'), [self.t('en_cours')])
         r = s.console_reset_admin(self.qui)
         self.message(self.t('reset'), r['sortie'].splitlines()[-12:] or [self.t('ok')])
         self.e.page(self.t('reset'), [])
@@ -1113,18 +1138,32 @@ def main(s) -> int:
     for sg in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
         signal.signal(sg, signal.SIG_IGN)
     os.environ.setdefault('TERM', 'linux')
+    langue, ecran = s.console_langue(), None
+    s.console_clavier(s.console_clavier(), garder=False)
+    try:
+        import socle_ecran
+        if not os.path.exists(f'{s.RUN}/ecran-en-panne'):
+            socle_ecran.preparer(s.app_conf(), s.version_app(), len(s.accueil_appli(langue)))
+    except Exception:
+        pass                             # dit par _ecran, qui recommence
     _attendre_plymouth()
+    try:
+        socle_ecran.reprendre()
+    except Exception:
+        pass
+    try:
+        ecran = _ecran(s)
+        if hasattr(ecran, 'attente'):
+            ecran.attente(s.version_app(), len(s.accueil_appli(langue)))              # plymouth vient de rendre une console vide : pas d'écran noir
+    except Exception as x:
+        s.journal(f'console : écran impossible ({type(x).__name__}) : agetty', 'err')
     try:                                 # messages d'erreur jamais par-dessus l'écran (journal seulement)
         fd = os.open(os.devnull, os.O_WRONLY)
         os.dup2(fd, 2)
         os.close(fd)
     except OSError:
         pass
-    langue = s.console_langue()
-    try:
-        ecran = _ecran(s)
-    except Exception as x:               # terminal inutilisable par curses : invite habituelle plutôt que rien
-        s.journal(f'console : écran impossible ({type(x).__name__}) : agetty', 'err')
+    if ecran is None:                    # terminal inutilisable par curses : invite habituelle plutôt que rien
         _agetty()
         return 0
     try:

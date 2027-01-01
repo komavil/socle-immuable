@@ -198,6 +198,7 @@ CATALOGUE: list[tuple[str, str]] = [
     ('intégrité : intervalle de 15 à 1440 min', 'integrity: interval from 15 to 1440 min'),
     ('configuration : sauvegarde_arret et choix_demarrage (booléens), rétention de 1 à 365, délai de la destination de 10 à 120 s, délai du choix de 0 à 600 s',
      'configuration: sauvegarde_arret and choix_demarrage (booleans), retention from 1 to 365, destination timeout from 10 to 120 s, choice delay from 0 to 600 s'),
+    ('clavier : fr ou us', 'keyboard: fr or us'),
     ('console : actif (booléen), délai de confirmation de 30 à 600 s, inactivité de 1 à 60 min',
      'console: actif (boolean), confirmation delay from 30 to 600 s, idle time from 1 to 60 min'),
     ('redémarrage « nettoyage » non fait ({}) : {}', '"cleanup" restart not done ({}): {}'),

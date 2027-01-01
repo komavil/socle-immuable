@@ -225,8 +225,8 @@ couche_ouvrir()
 	# $1 = couche, $2 = nom : image vérifiée ouverte sous dm-verity et montée sur $SOCLE/<couche> ; son contenu doit
 	# déclarer le même nom que le manifeste (fichier extension-release et app.conf, dans l'image vérifiée)
 	mkdir -p "$SOCLE/$1"
-	if ! "$COUCHE_VERITYSETUP" open "$couche_data" "socle-$1${SOCLE_DM:-}" "$couche_hash" "$couche_rh" --restart-on-corruption \
-			${SOCLE_SUITE:+--shared} \
+	if ! "$COUCHE_VERITYSETUP" open "$couche_data" "socle-$1${SOCLE_DM:-}" "$couche_hash" "$couche_rh" \
+			$([ -n "${COUCHE_APERCU:-}" ] || echo --restart-on-corruption) ${SOCLE_PARTAGE-${SOCLE_SUITE:+--shared}} \
 		|| ! mount -t squashfs -o ro "/dev/mapper/socle-$1${SOCLE_DM:-}" "$SOCLE/$1"; then
 		"$COUCHE_VERITYSETUP" close "socle-$1${SOCLE_DM:-}" 2>/dev/null
 		couche_raison="image illisible après vérification"
@@ -319,7 +319,8 @@ couche_verifier()
 		return 1
 	fi
 	_t0="$(date +%s)"
-	if ! "$COUCHE_VERITYSETUP" verify "$couche_data" "$couche_hash" "$couche_rh" > "$SOCLE/manifeste/$1.verify.log" 2>&1; then
+	# aperçu (logo seul, avant les vérifications complètes) : chaque bloc lu est vérifié par dm-verity, l'image entière le sera ensuite
+	if [ -z "${COUCHE_APERCU:-}" ] && ! "$COUCHE_VERITYSETUP" verify "$couche_data" "$couche_hash" "$couche_rh" > "$SOCLE/manifeste/$1.verify.log" 2>&1; then
 		couche_raison="image modifiée : au moins un bloc ne correspond pas à l'empreinte racine signée ($(echo "$couche_rh" | cut -c1-16)…)"
 		return 1
 	fi

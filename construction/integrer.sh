@@ -44,8 +44,9 @@ install -m 0755 "$ICI/bin/socle-installateur" "$L/socle-installateur"
 install -m 0644 "$ICI/bin/socle_console.py" "$L/socle_console.py"
 install -m 0644 "$ICI/bin/socle_couches.py" "$L/socle_couches.py"
 install -m 0644 "$ICI/bin/socle_voies.py" "$L/socle_voies.py"
-for f in socle_ecran socle_etapes socle_acces; do install -m 0644 "$ICI/bin/$f.py" "$L/$f.py"; done
+for f in socle_ecran socle_etapes socle_acces socle_clavier; do install -m 0644 "$ICI/bin/$f.py" "$L/$f.py"; done
 install -m 0644 "$ICI/ecran/polices.bin" "$L/polices.bin"
+install -d "$L/claviers"; install -m 0644 "$ICI"/ecran/claviers/*.bmap "$L/claviers/"
 install -m 0755 "$ICI/bin/socle-suite" "$L/socle-suite"
 install -m 0644 "$ICI/bin/socle_messages.py" "$L/socle_messages.py"
 install -m 0644 "$ICI"/sysupdate.d/*.transfer.in "$L/sysupdate.d/"
@@ -71,6 +72,7 @@ install -m 0755 "$ICI/initramfs/hook" "$R/usr/share/initramfs-tools/hooks/socle-
 install -m 0644 "$ICI/initramfs/socle" "$R/usr/share/initramfs-tools/scripts/socle"
 install -m 0644 "$ICI/initramfs/socle-couches" "$R/usr/share/initramfs-tools/scripts/socle-couches"
 install -m 0644 "$ICI/initramfs/conf" "$R/usr/share/initramfs-tools/conf-socle"
+for d in init-bottom panic; do install -D -m 0755 "$ICI/initramfs/$d/socle-ecran" "$R/usr/share/initramfs-tools/scripts/$d/socle-ecran"; done
 for u in "$ICI"/systemd/*.service "$ICI"/systemd/*.timer "$ICI"/systemd/*.target; do install -m 0644 "$u" "$R/usr/lib/systemd/system/"; done
 # console d'administration sur tty1 (getty@tty1 : « socle console » à la place d'agetty ; curses de libpython3-stdlib,
 # rien d'ajouté à l'image ; ping de iputils-ping pour le test réseau s'il est dans l'image)
@@ -80,9 +82,10 @@ install -d "$R/usr/lib/systemd/system/nftables.service.d" "$R/usr/share/doc/socl
 install -m 0644 "$ICI/systemd/nftables.service.d/socle-ssh.conf" "$R/usr/lib/systemd/system/nftables.service.d/"
 install -m 0644 "$ICI"/ecran/licences/*.txt "$R/usr/share/doc/socle-immuable/"      # polices dessinées dans polices.bin et le thème
 chroot "$R" python3 -c 'import curses' 2>/dev/null || { echo "module curses absent de la racine (libpython3-stdlib)" >&2; exit 1; }
-# écran de démarrage et d'arrêt : plymouth et le thème du socle ; logo, nom et couleur viennent de l'image de l'appli. Rien dans
-# l'initramfs, commun à tous les produits : l'écran commence quand l'image de l'appli est vérifiée et montée. « socle etapes » ferme
-# plymouth quand l'appli répond : ses propres unités de fin sont masquées
+# écran de démarrage et d'arrêt : plymouth et le thème du socle ; logo, nom et couleur viennent de l'image de l'appli.
+# L'écran commence dans l'initramfs (initramfs/hook, initramfs/socle) : fond et barre, puis la marque de l'appli dès que son image est
+# vérifiée. Le crochet de Debian n'est pas repris : il embarque tous les pilotes graphiques et leurs micrologiciels. « socle etapes »
+# ferme plymouth quand l'appli répond : ses propres unités de fin sont masquées
 install -d "$R/usr/share/plymouth/themes/socle"
 install -m 0644 "$ICI"/ecran/theme/* "$R/usr/share/plymouth/themes/socle/"
 printf '[Daemon]\nTheme=socle\nShowDelay=0\nDeviceTimeout=8\n' > "$R/usr/share/plymouth/plymouthd.defaults"
@@ -91,6 +94,13 @@ chroot "$R" systemctl mask plymouth-quit.service plymouth-quit-wait.service >/de
 # accès système : le serveur SSH de Debian n'est jamais lancé, l'image ne porte aucune clé d'hôte ; seul socle-ssh.service sert
 chroot "$R" systemctl mask ssh.service ssh.socket >/dev/null
 rm -f "$R"/etc/ssh/ssh_host_*
+# systemd ouvrirait de lui-même SSH à l'hyperviseur (AF_VSOCK) et par une socket locale, hors de l'accès système : générateur masqué
+# (systemd.generator(7)). Sans vsock, il écrivait aussi une erreur au journal à chaque démarrage
+install -d "$R/etc/systemd/system-generators"
+ln -sf /dev/null "$R/etc/systemd/system-generators/systemd-ssh-generator"
+# pas de Wi-Fi : cfg80211 était chargé par la seule question de systemd-networkd (alias nl80211) et cherchait regulatory.db, absent
+install -d "$R/etc/modprobe.d"
+printf '# Socle immuable : aucune carte Wi-Fi gérée\nblacklist cfg80211\n' > "$R/etc/modprobe.d/socle-sans-wifi.conf"
 cat > "$R/etc/profile.d/socle-acces.sh" <<'PROFIL'
 # dit à chaque session de root que le système est en RAM
 [ "$(id -u)" != 0 ] || [ ! -t 1 ] || printf '%s\n' "Système immuable : ce qui est changé à la main disparaît au redémarrage. / Immutable system: manual changes are lost at the next restart."

@@ -171,3 +171,31 @@ def test_build_socle_compile_apres_tout_changement_et_avant_la_signature():
     b = (ICI / 'construction/build-socle.sh').read_text()
     i = b.index('"$ICI/compiler_python.sh" --socle "$R"')
     assert b.index('"$ICI/integrer.sh" --socle') < b.rindex("<<'CHROOT'", 0, i) < i < b.index('artefacts-socle --racine')
+
+
+# --------------------------------------------------------------------------- .pyc figés juste avant mksquashfs (figer_pyc.py)
+def figer(racine: Path):
+    return subprocess.run([sys.executable, '-I', str(ICI / 'construction' / 'figer_pyc.py'), str(racine)], capture_output=True, text=True)
+
+
+def test_pyc_figes_source_plus_relue(construite):
+    d, _ = construite
+    avant = pyc(d)
+    r = figer(d['racine'])
+    assert r.returncode == 0 and f'{len(avant)} fichier(s)' in r.stdout, r.stderr
+    for n, b in pyc(d).items():
+        assert b[4:8] == b'\x01\0\0\0' and b[8:] == avant[n][8:]                                # PEP 552 : unchecked-hash, code inchangé
+    assert f'0 fichier(s), {len(avant)} laissé' in figer(d['racine']).stdout                     # rejouable
+
+
+def test_pyc_sans_rapport_avec_sa_source_refuse(construite):
+    d, _ = construite
+    (d['racine'] / 'usr/lib/python3/dist-packages/module.py').write_text('x = 666\n')
+    r = figer(d['racine'])
+    assert r.returncode != 0 and 'ne correspond pas à sa source' in r.stderr
+
+
+def test_toutes_les_images_figees_et_en_blocs_de_128_ko():
+    for f, n in (('construire.sh', 2), ('construire-couche.sh', 1)):
+        t = (ICI / 'construction' / f).read_text()
+        assert t.count('figer_pyc.py" ') == n == t.count('  mksquashfs "') == t.count(' -b 128K ') and '-b 1M' not in t

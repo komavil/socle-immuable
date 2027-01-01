@@ -45,6 +45,7 @@ import importlib.util  # noqa: E402
 _s = importlib.util.spec_from_file_location('socle', '/usr/lib/socle-immuable/socle.py')
 socle = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(socle)
+import socle_clavier  # noqa: E402
 
 MEDIA = '/run/socle/media/socle'
 T = {
@@ -65,6 +66,10 @@ T = {
         'rempli': 'le disque {n} contient {c} : rien n\'a été écrit. L\'autoriser par « effacer », ou garder les données d\'une installation de {app} par « garder »',
         'introuvable': 'disque {n} introuvable, ambigu ou nommé /dev/sdX : le désigner par /dev/disk/by-id/… ou par son numéro de série. Rien n\'a été écrit',
         'garde_fini': 'Données gardées.',
+        'lecture': 'Lecture des disques (quelques secondes par disque)...', 'lu': '  {d} ({g:.1f} Gio)...',
+        'suite': '[Entrée] revenir au choix du disque, [r] redémarrer, [e] éteindre : ', 'arret': 'e',
+        'change': 'les disques ont changé depuis leur affichage ({n}) : rien n\'a été écrit',
+        'interrompu': 'Interrompu.',
         'annule': 'Annulé : rien n\'a été écrit.', 'ecrit': 'Écriture du système sur {d}...', 'fini': 'Installation terminée. Retirer le CD ; redémarrage dans 10 s.',
         'petit': 'Le disque système doit faire au moins {m} Gio (partition de données comprise : {m2} Gio).', 'echec': 'ÉCHEC : {e}',
         'deja': '{app} est déjà installé depuis ce support (sans question) sur {d}. Retirer le CD ou démarrer sur le disque ; arrêt de la machine dans 30 s.',
@@ -93,6 +98,10 @@ T = {
         'rempli': 'disk {n} contains {c}: nothing was written. Allow it with "effacer", or keep the data of an installation of {app} with "garder"',
         'introuvable': 'disk {n} not found, ambiguous or named /dev/sdX: name it by /dev/disk/by-id/… or by its serial number. Nothing was written',
         'garde_fini': 'Data kept.',
+        'lecture': 'Reading the disks (a few seconds per disk)...', 'lu': '  {d} ({g:.1f} GiB)...',
+        'suite': '[Enter] back to the disk choice, [r] restart, [s] shut down: ', 'arret': 's',
+        'change': 'the disks have changed since they were displayed ({n}): nothing was written',
+        'interrompu': 'Interrupted.',
         'annule': 'Cancelled: nothing was written.', 'ecrit': 'Writing the system to {d}...', 'fini': 'Installation complete. Remove the CD; rebooting in 10 s.',
         'petit': 'The system disk must be at least {m} GiB ({m2} GiB with the data partition).', 'echec': 'FAILED: {e}',
         'deja': '{app} is already installed from this media (unattended) on {d}. Remove the CD or boot from the disk; powering off in 30 s.',
@@ -489,6 +498,20 @@ def gardable(d: dict, t: dict, app: str, v: str, socle_v: str) -> str:
     return t['recent'].format(n=d['nom'], v2=r) if r else ''
 
 
+def fiche(d: dict, t: dict) -> str:
+    """Ce qui reconnaît un disque à coup sûr : son nom /dev/sdX change d'un démarrage à l'autre."""
+    serie = t['serie'].format(s=d['serie']) if d['serie'] else ''
+    return f'/dev/{d["nom"]:<10} {d["taille"] / 2**30:8.1f} Gio  {" ".join(x for x in (d["modele"], d["tran"], serie) if x)}'
+
+
+def inchanges(choisis: list, t: dict) -> None:
+    """Disques relus : chaque disque choisi porte encore le nom, la taille, le modèle et le numéro de série affichés."""
+    vus = {d['nom']: d for d in disques()}
+    for d in choisis:
+        if d and any((vus.get(d['nom']) or {}).get(k) != d[k] for k in ('taille', 'modele', 'serie')):
+            raise ValueError(t['change'].format(n=d['nom']))
+
+
 def assez_grand(d: dict, t: dict, avec_donnees: bool) -> None:
     if d['taille'] < (MIN_SYS + (MIN_DONNEES if avec_donnees else 0)) << 30:
         raise ValueError(t['petit'].format(m=MIN_SYS, m2=MIN_SYS + MIN_DONNEES))
@@ -550,6 +573,8 @@ def plan_console(ds: list[dict], choix: dict, t: dict, app: str, v: str, socle_v
         if non:
             print(non)
         elif oui(t['garder_sys'].format(app=app, n=sysd['nom'])):
+            inchanges([sysd], t)
+            print('  ' + fiche(sysd, t))
             return (sysd, True, None, False) if question(t['conf_garder'].format(n=sysd['nom']), '-') == sysd['nom'] else None
     autres = [d for d in ds if d is not sysd]
     prefere = [d for d in autres if d['meme'] == 'donnees'] + [d for d in autres if not d['contenu']]
@@ -557,7 +582,10 @@ def plan_console(ds: list[dict], choix: dict, t: dict, app: str, v: str, socle_v
     garde_don = bool(datad and datad['meme'] == 'donnees' and oui(t['garder_don'].format(app=app, n=datad['nom'])))
     assez_grand(sysd, t, datad is None)
     a_effacer = [sysd] + ([datad] if datad and not garde_don else [])
+    inchanges([sysd, datad], t)
+    print()
     for d in a_effacer:
+        print('  ' + fiche(d, t))
         if d.get('reparti'):
             print(d['reparti'])
     if question(t['conf'].format(l=' + '.join('/dev/' + d['nom'] for d in a_effacer), n=sysd['nom']), '-') != sysd['nom']:
@@ -567,6 +595,17 @@ def plan_console(ds: list[dict], choix: dict, t: dict, app: str, v: str, socle_v
         if question(t['confd'].format(n=d['nom'], c=d['contenu']), '-') != d['nom']:
             return None
     return sysd, False, datad, garde_don
+
+
+def garder_clavier(part: str, clavier: str) -> None:
+    """Même disposition à la console de la machine installée : le mot de passe root se retape comme il a été choisi."""
+    subprocess.run(['udevadm', 'settle'], check=False)
+    with tempfile.TemporaryDirectory() as m:
+        subprocess.run(['mount', part, m], check=True)
+        try:
+            socle_clavier.ecrire(m, clavier)
+        finally:
+            subprocess.run(['umount', m], check=False)
 
 
 def main() -> int:
@@ -581,7 +620,29 @@ def main() -> int:
     lang = choix.get('langue') if choix.get('langue') in T else 'fr' if auto else \
         ('en' if question('Langue / Language [fr/en] (fr) : ', 'fr').lower().startswith('e') else 'fr')
     t = T[lang]
-    print('\n' + t['titre'].format(app=app, v=v) + '\n')
+    clavier = ''
+    if not auto:
+        d = 'us' if lang == 'en' else 'fr'
+        clavier = 'us' if question(f'Clavier / Keyboard [fr/us] ({d}) : ', d).lower().startswith('u') else 'fr'
+        socle_clavier.poser(clavier)
+    print('\n' + t['titre'].format(app=app, v=v))
+    while True:
+        try:
+            code = installer(cf, t, lang, clavier, choix, auto, app, label, v)
+        except KeyboardInterrupt:
+            print('\n' + t['interrompu'])
+            code = 1
+        if code == 0 or auto:
+            return code
+        k = question('\n' + t['suite'], '').lower()[:1]          # jamais un écran mort : rien n'oblige à couper la machine
+        if k in ('r', t['arret']):
+            subprocess.run(['systemctl', 'reboot' if k == 'r' else 'poweroff'])
+            return 0
+
+
+def installer(cf: dict, t: dict, lang: str, clavier: str, choix: dict, auto: bool, app: str, label: str, v: str) -> int:
+    """Choix des disques, confirmation, écriture. 0 : installé (ou déjà fait) ; 1 : annulé, refusé ou en échec."""
+    print('\n' + t['lecture'])
     ds = disques()
     if not ds:
         print(t['aucun'])
@@ -596,14 +657,14 @@ def main() -> int:
             return 0
     socle_v = socle.os_release().get('IMAGE_VERSION', '') if socle.deux_images() else ''
     for d in ds:
+        print(t['lu'].format(d='/dev/' + d['nom'], g=d['taille'] / 2**30))
         d['contenu'] = contenu(d, t)
         d['meme'], d['images'] = meme_appli(d, app, label)
     repartis(ds, t)
-    print(t['disques'])
+    print('\n' + t['disques'])
     for i, d in enumerate(ds, 1):
         quoi = (t['contient'].format(c=d['contenu']) + (' — ' + t['gardable'].format(app=app) if d['meme'] else '')) if d['contenu'] else t['vide']
-        serie = t['serie'].format(s=d['serie']) if d['serie'] else ''
-        print(f'  {i}. /dev/{d["nom"]:<10} {d["taille"] / 2**30:8.1f} Gio  {" ".join(x for x in (d["modele"], d["tran"], serie) if x)}\n       {quoi}')
+        print(f'  {i}. {fiche(d, t)}\n       {quoi}')
         if d['reparti']:
             print('       ' + d['reparti'])
     print('\n' + t['aide'])
@@ -617,6 +678,11 @@ def main() -> int:
         return 1
     sysd, garde_sys, datad, garde_don = plan
     root = '' if auto or garde_sys else mot_de_passe_root(t)      # sans question : fichier de premier démarrage de l'appli
+    try:
+        inchanges([sysd, datad], t)
+    except ValueError as e:
+        print(t['echec'].format(e=e))
+        return 1
     # les deux disques avant la première écriture : jamais d'installation à moitié
     for d in [sysd] + ([datad] if datad and not garde_don else []):
         q = liberer(d['nom'])
@@ -632,6 +698,8 @@ def main() -> int:
             subprocess.run(['/usr/lib/socle-immuable/socle-disque', 'donnees', '--disque', '/dev/' + datad['nom'], '--label', label], check=True)
         if garde_sys or garde_don:
             print(t['garde_fini'])
+        if clavier:
+            garder_clavier(partition(sysd['nom'], numeros()[0]), clavier)
         if root:
             subprocess.run(['udevadm', 'settle'], check=False)
             socle._acces().root_installation(partition(sysd['nom'], numeros()[0]), root)

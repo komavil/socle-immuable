@@ -92,7 +92,8 @@ if [ "$ETAPE" = artefacts-socle ]; then
   KVER="$(ls "$R/lib/modules" | sort -V | tail -1)"
   [ -f "$R/boot/vmlinuz-$KVER" ] && [ -f "$R/boot/initrd.img-$KVER" ] || { echo "noyau / initramfs $KVER absent" >&2; exit 1; }
   LISTE="$(chroot "$R" lsinitramfs "/boot/initrd.img-$KVER")"
-  for f in scripts/socle scripts/socle-couches sbin/gpgv sbin/veritysetup sbin/sha256sum; do
+  for f in scripts/socle scripts/socle-couches sbin/gpgv sbin/veritysetup sbin/sha256sum \
+    scripts/init-bottom/socle-ecran sbin/plymouthd usr/share/plymouth/themes/socle/socle.script; do
     grep -qx "$f" <<< "$LISTE" || grep -qx "usr/$f" <<< "$LISTE" || { echo "initramfs sans $f" >&2; exit 1; }
   done
   W="$R/run/socle-build"
@@ -100,7 +101,8 @@ if [ "$ETAPE" = artefacts-socle ]; then
   mountpoint -q "$W" || mount --bind "$OUT" "$W"
   trap 'umount "$W" 2>/dev/null; rmdir "$W" 2>/dev/null || true' EXIT
   rm -f "$OUT"/*.root.raw "$OUT"/*.verity.raw "$OUT"/*.efi "$OUT/SHA256SUMS" "$OUT/SHA256SUMS.gpg"
-  mksquashfs "$R" "$OUT/root.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 1M -no-progress -quiet \
+  python3 -I "$ICI/construction/figer_pyc.py" "$R"
+  mksquashfs "$R" "$OUT/root.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 128K -no-progress -quiet \
     -wildcards -e 'proc/*' 'sys/*' 'dev/*' 'run/*' 'tmp/*' 'var/tmp/*' 'efi/*' 'var/lib/socle/donnees/*'
   SEL="$(sha256sum "$OUT/root.sqfs" | cut -c1-64)"
   VUUID="$(echo "$SEL" | sed -e 's/^\(........\)\(....\)\(....\)\(....\)\(............\).*/\1-\2-\3-\4-\5/')"
@@ -163,8 +165,37 @@ iso() {   # $1 = dossier de l'arborescence (fichiers dans /socle), $2 = nom du v
   for u in "$@"; do mcopy -i "$efi" "$u" "::/EFI/Linux/$(basename "$u")"; done
   printf 'timeout 10\neditor no\nauto-entries no\nauto-firmware no\ndefault %s\n' "$(basename "$1")" > "$arbre.loader.conf"
   mcopy -i "$efi" "$arbre.loader.conf" ::/loader/loader.conf
+  # l'image EFI est un fichier de l'ISO : ajoutée après le volume, elle est lue vide en lecteur CD par les micrologiciels EDK2
+  # (QEMU, Proxmox, KVM), qui s'arrêtent à la taille du volume
+  install -d "$arbre/boot"; mv "$efi" "$arbre/boot/efiboot.img"
   xorriso -as mkisofs -quiet -iso-level 3 -R -J -joliet-long -V "$vol" \
-    -append_partition 2 0xef "$efi" -appended_part_as_gpt -e --interval:appended_partition_2:all:: -no-emul-boot -o "$sortie" "$arbre"
+    -e boot/efiboot.img -no-emul-boot -efi-boot-part --efi-boot-image -o "$sortie" "$arbre"
+  controle_iso "$sortie"
+}
+
+controle_iso() {   # l'image de démarrage EFI tient dans le volume ISO et sert aussi d'ESP (clé USB)
+  python3 -I - "$1" <<'PY'
+import struct, sys
+ESP = bytes.fromhex('28732ac11ff8d211ba4b00a0c93ec93b')
+with open(sys.argv[1], 'rb') as f:
+    def lire(o, n):
+        f.seek(o); return f.read(n)
+    volume = struct.unpack('<I', lire(16 * 2048 + 80, 4))[0]
+    cat = lire(struct.unpack('<I', lire(17 * 2048 + 71, 4))[0] * 2048, 64)
+    lba = struct.unpack('<I', cat[40:44])[0]
+    gpt = lire(512, 92)
+    debut, nb, taille = struct.unpack('<QII', gpt[72:88]) if gpt[:8] == b'EFI PART' else (0, 0, 128)
+    parts = [lire(debut * 512 + i * taille, 48) for i in range(min(nb, 128))]
+    esp = [struct.unpack('<QQ', e[32:48]) for e in parts if e[:16] == ESP]
+    fat = lire(lba * 2048, 512)
+    octets = (struct.unpack('<H', fat[19:21])[0] or struct.unpack('<I', fat[32:36])[0]) * 512
+if cat[32] != 0x88 or fat[510:512] != b'\x55\xaa':
+    sys.exit("ÉCHEC : aucune image de démarrage EFI dans l'ISO")
+if lba * 2048 + octets > volume * 2048:
+    sys.exit("ÉCHEC : image de démarrage EFI hors du volume ISO (illisible en lecteur CD)")
+if lba * 4 not in [d for d, _ in esp]:
+    sys.exit("ÉCHEC : image de démarrage EFI absente de la table des partitions (clé USB)")
+PY
 }
 
 controle_paire() {   # paire (socle, appli) contrôlée avec les clés et les outils de l'image du socle elle-même
@@ -271,7 +302,8 @@ if [ "$ETAPE" = artefacts ]; then
   mountpoint -q "$W" || mount --bind "$OUT" "$W"
   trap 'umount "$W" 2>/dev/null; rmdir "$W" 2>/dev/null || true' EXIT
   rm -f "$OUT"/*.root.raw "$OUT"/*.verity.raw "$OUT"/*.efi "$OUT/SHA256SUMS" "$OUT/SHA256SUMS.gpg"
-  mksquashfs "$R" "$OUT/root.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 1M -no-progress -quiet \
+  python3 -I "$ICI/construction/figer_pyc.py" "$R"
+  mksquashfs "$R" "$OUT/root.sqfs" -noappend -comp zstd -Xcompression-level 15 -b 128K -no-progress -quiet \
     -wildcards -e 'proc/*' 'sys/*' 'dev/*' 'run/*' 'tmp/*' 'var/tmp/*' 'efi/*' 'var/lib/socle/donnees/*'
   SEL="$(sha256sum "$OUT/root.sqfs" | cut -c1-64)"
   VUUID="$(echo "$SEL" | sed -e 's/^\(........\)\(....\)\(....\)\(....\)\(............\).*/\1-\2-\3-\4-\5/')"
